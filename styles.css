@@ -48,6 +48,8 @@ button.danger { color: var(--red); }
   border-bottom: 1px solid var(--edge);
 }
 .brand, .file-actions, .workspace-actions { display: flex; align-items: center; gap: 9px; }
+.file-actions { flex-wrap: wrap; justify-content: flex-end; }
+.workspace-actions { max-width: calc(100% - 120px); flex-wrap: wrap; justify-content: flex-end; }
 .brand { gap: 13px; }
 .brand-mark {
   position: relative;
@@ -217,6 +219,13 @@ dialog::backdrop { background: #10120ec7; }
 .preview-line.player { border-color: var(--amber); }
 .preview-options { display: grid; gap: 8px; margin-top: 10px; }
 .preview-options button { text-align: left; white-space: normal; }
+.story-tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 16px; }
+.story-panel { margin: 12px 0; }
+.story-panel .field { margin-top: 10px; }
+.story-popup { white-space: pre-wrap; }
+.story-field textarea { min-height: 7em; }
+.binding-error { color: var(--red); overflow-wrap: anywhere; }
+.field[hidden] { display: none; }
 .error-list { padding-left: 20px; line-height: 1.55; overflow-wrap: anywhere; }
 .error-list .error { color: var(--red); }
 .notice { position: fixed; z-index: 3; bottom: 18px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 36px); padding: 10px 15px; background: #373c30; border: 1px solid #5a6651; border-radius: 7px; font-size: .875rem; }
@@ -225,17 +234,25 @@ dialog::backdrop { background: #10120ec7; }
   .workspace { grid-template-columns: minmax(0, 1fr) 304px; }
   .workspace-bar { padding: 0 14px; }
   .workspace-actions { gap: 2px; }
-  .workspace-actions button { padding-left: 6px; padding-right: 6px; }
+  .workspace-actions button { padding: 6px; }
   .legend { display: none; }
   .board-footer { justify-content: end; }
 }
+@media (min-width: 701px) and (max-width: 1100px) {
+  .file-actions { gap: 4px; }
+  .file-actions button { padding: 6px 8px; }
+}
+@media (min-width: 701px) and (max-width: 760px) {
+  .workspace-actions button { font-size: .8rem; padding-inline: 5px; }
+}
 @media (max-width: 700px) {
   .topbar { height: auto; padding: 12px; flex-wrap: wrap; }
-  .file-actions { flex-wrap: wrap; gap: 6px; }
+  .file-actions { justify-content: flex-start; gap: 6px; }
   .file-actions button { padding-left: 9px; padding-right: 9px; }
   .workspace { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(420px, 61dvh) auto; }
   .workspace-bar { padding: 9px 12px; align-items: start; flex-direction: column; }
   .project-heading { width: 100%; }
+  .workspace-actions { max-width: none; justify-content: flex-start; }
   .inspector { grid-column: 1; grid-row: 3; border-left: 0; border-top: 1px solid var(--edge); }
   .inspector-content { overflow: visible; }
 }

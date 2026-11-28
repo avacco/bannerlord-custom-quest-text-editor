@@ -64,12 +64,17 @@ const DialogueProject = (() => {
     let csharp;
     let registrations;
     if (data.csharp !== undefined) {
-      const { filename, source, parser } = data.csharp ?? {};
+      const { filename, source, parser, path, storyEdits } = data.csharp ?? {};
       if (!string(filename, 300) || !/\.cs$/i.test(filename) || !string(source, 2_000_000)) {
         throw new Error('El proyecto contiene datos de origen C# inválidos.');
       }
       csharp = { filename, source };
-      if (parser === 2) csharp.parser = parser;
+      if (parser === 2 || parser === 3) csharp.parser = parser;
+      if (string(path, 4096)) csharp.path = path;
+      if (storyEdits !== undefined) {
+        csharp.storyEdits = storyEdits;
+        StoryContent.editsFor(csharp, csharpString);
+      }
       registrations = CSharpDialogue.registrations(csharp).slots;
       if (!registrations.length) throw new Error('El origen C# ya no contiene registros compatibles.');
     }
@@ -100,7 +105,7 @@ const DialogueProject = (() => {
           throw new Error('Una línea hace referencia a un registro C# desconocido.');
         }
         result.slot = slot;
-        if (csharp.parser === 2) {
+        if (csharp.parser >= 2) {
           if (line.computedText === true) result.computedText = true;
           if (line.repeat === true) result.repeat = true;
         }
@@ -132,7 +137,7 @@ const DialogueProject = (() => {
 
     for (const state of project.states) {
       const title = state.title.trim() || state.id;
-      if (!(project.csharp?.parser === 2 ? /^[A-Za-z0-9_.$:-]+$/ : tokenPattern).test(state.token)) errors.push(`«${title}» necesita un token válido, sin espacios.`);
+      if (!(project.csharp?.parser >= 2 ? /^[A-Za-z0-9_.$:-]+$/ : tokenPattern).test(state.token)) errors.push(`«${title}» necesita un token válido, sin espacios.`);
       else if (tokens.has(state.token)) errors.push(`El token «${state.token}» está repetido.`);
       tokens.add(state.token);
     }
@@ -145,7 +150,7 @@ const DialogueProject = (() => {
       bySource.get(line.source)?.push(line);
       if (!states.has(line.destination)) errors.push(`«${label}» necesita un destino.`);
       const localized = line.localization && line.localization !== '!';
-      if (!line.text.trim() && !localized && !(project.csharp?.parser === 2 && line.consequence)) errors.push(`«${label}» necesita texto o una clave de traducción.`);
+      if (!line.text.trim() && !localized && !(project.csharp?.parser >= 2 && line.consequence)) errors.push(`«${label}» necesita texto o una clave de traducción.`);
       if (slot?.kind !== 'flow' && !slot?.template) {
         if (!tokenPattern.test(line.key)) errors.push(`«${label}» necesita un ID de línea válido, sin espacios.`);
         else if (keys.has(line.key)) errors.push(`El ID de línea «${line.key}» está repetido.`);
@@ -191,10 +196,13 @@ const DialogueProject = (() => {
     return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
   }
 
-  function generate(project) {
+  function generate(project, preserveUnchanged = false, extraEdits = []) {
+    const edits = preserveUnchanged && project.csharp ? CSharpDialogue.fileEdits(project, csharpString) : null;
+    if (preserveUnchanged && edits && !edits.length) return CSharpDialogue.applyEdits(project.csharp.source, extraEdits);
     const { errors } = validate(project);
     if (errors.length) throw new Error(errors[0]);
-    if (project.csharp) return CSharpDialogue.exportFile(project, csharpString);
+    if (edits) return CSharpDialogue.applyEdits(project.csharp.source, [...edits, ...extraEdits]);
+    if (project.csharp) return CSharpDialogue.exportFile(project, csharpString, extraEdits);
     const tokens = new Map(project.states.map(state => [state.id, state.token]));
     const calls = project.lines.map(line => {
       const method = line.speaker === 'player' ? 'AddPlayerLine' : 'AddDialogLine';
@@ -207,5 +215,5 @@ const DialogueProject = (() => {
     return `private void AddDialogs(CampaignGameStarter starter)\n{\n${calls.join('\n\n')}\n}\n`;
   }
 
-  return { fresh, demo, importProject, validate, generate };
+  return { fresh, demo, importProject, validate, generate, csharpString };
 })();

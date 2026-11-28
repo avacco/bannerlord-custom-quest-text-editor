@@ -7,8 +7,10 @@
   <title>Forja de diálogos · Bannerlord</title>
   <link rel="stylesheet" href="styles.css">
   <script src="csharp.js" defer></script>
+  <script src="story-content.js" defer></script>
   <script src="project.js" defer></script>
   <script src="localization.js" defer></script>
+  <script src="mod-folder.js" defer></script>
   <script src="editor.js" defer></script>
 </head>
 <body>
@@ -19,10 +21,14 @@
     </div>
     <div class="file-actions">
       <button id="open-project" type="button" title="Abrir JSON, C# o catálogos XML">Abrir archivo</button>
+      <button id="open-folder" type="button">Abrir carpeta</button>
       <button id="save-project" type="button">Guardar JSON</button>
+      <button id="edit-catalogs" type="button" hidden>Catálogos XML</button>
       <button id="export-xml" type="button" hidden>Exportar XML</button>
       <button id="export-code" class="primary" type="button"><span class="code-icon" aria-hidden="true">&lt;/&gt;</span> Exportar C#</button>
+      <button id="export-folder" class="primary" type="button" hidden>Exportar mod (.zip)</button>
       <input id="project-file" type="file" accept=".json,.cs,.xml,application/json" multiple hidden>
+      <input id="mod-folder" type="file" webkitdirectory multiple hidden>
     </div>
   </header>
 
@@ -39,6 +45,7 @@
       <div class="workspace-actions">
         <button id="new-project" type="button" class="quiet">Nuevo</button>
         <button id="load-demo" type="button" class="quiet">Cargar ejemplo</button>
+        <button id="story-content" type="button" hidden>Contenido del mod</button>
         <button id="play-dialogue" type="button" class="play" title="Probar desde el estado seleccionado"><span aria-hidden="true">▷</span> Probar diálogo</button>
       </div>
     </div>

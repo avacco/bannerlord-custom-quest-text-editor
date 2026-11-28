@@ -17,7 +17,11 @@
   let project = DialogueProject.demo();
   let opened = [project];
   let catalogs = [];
+  let languageManifests = [];
   let textSources = [];
+  let content = { popups: [], quests: [], persuasion: [] };
+  let modFolder = null;
+  let importing = false;
   let translations = new Map();
   let xmlVariants = new Map();
   let textMembers = new Map();
@@ -26,6 +30,7 @@
   const indexedSources = new WeakMap();
   const dirtyProjects = new Set();
   const dirtyCatalogs = new Set();
+  const dirtyStoryFiles = new Set();
   let selectedState;
   let selectedLine;
   let connecting = null;
@@ -73,7 +78,7 @@
     const count = project.lines.length;
     const exits = project.states.filter(state => state.external).length;
     const size = `${count} ${count === 1 ? 'línea' : 'líneas'} · ${exits} ${exits === 1 ? 'salida' : 'salidas'}`;
-    $('project-summary').textContent = `${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}${dirtyProjects.has(project) || dirtyCatalogs.size ? ' · Sin guardar' : ''}`;
+    $('project-summary').textContent = `${modFolder ? modFolder.name + ' · ' : ''}${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}${dirtyProjects.has(project) || dirtyCatalogs.size || dirtyStoryFiles.size ? ' · Sin guardar' : ''}`;
     const { errors, warnings } = DialogueProject.validate(project);
     const issues = errors.length + warnings.length;
     $('validation-button').textContent = issues ? `Validación · ${issues}` : 'Validación';
@@ -146,7 +151,8 @@
         identify(port, `port:${line.id}`);
         port.setAttribute('aria-label', `Conectar línea ${line.key}`);
         port.setAttribute('aria-pressed', String(connecting === line.id));
-        port.disabled = Boolean(registrations()[line.slot]?.template);
+        const slot = registrations()[line.slot];
+        port.disabled = Boolean(slot?.template && !slot.destinationRange);
         port.title = port.disabled ? 'Destino calculado por el código C#' : 'Conectar a un estado';
         row.append(choice, port);
         card.append(row);
@@ -361,24 +367,54 @@
 
   function textDescriptor(line) {
     if (!line.computedText || !project.csharp) return { id: line.localization === '!' ? '' : line.localization, fallback: line.text };
+    const resolved = lineReference(line);
+    return resolved && StoryContent.currentText(resolved.file, resolved.reference);
+  }
+
+  function lineReference(line) {
     if (!savedReferences.has(project.csharp)) {
       savedReferences.set(project.csharp, CSharpDialogue.localizationReferences(project.csharp));
     }
-    let reference = savedReferences.get(project.csharp).get(line.id);
-    let owner = '';
+    return resolveReference(savedReferences.get(project.csharp).get(line.id), project.csharp);
+  }
+
+  function resolveReference(reference, file, owner = '') {
     const visited = new Set();
     while (reference?.member) {
       const name = reference.member;
       const key = name + ':' + (reference.arity ?? 'field');
-      if (visited.has(key)) return null;
-      visited.add(key);
       const qualified = owner ? owner + '.' + key : key;
-      const matches = textMembers.get(qualified) ?? textMembers.get(key);
-      if (matches?.length !== 1) return null;
-      owner = matches[0].owner;
-      reference = matches[0].reference;
+      const entry = findTextMember(textMembers.get(qualified) ?? textMembers.get(key), file);
+      if (!entry || visited.has(entry)) return null;
+      visited.add(entry);
+      owner = entry.owner;
+      file = entry.file;
+      reference = entry.reference;
     }
-    return reference ?? null;
+    return reference ? { reference, file } : null;
+  }
+
+  function findTextMember(matches = [], file) {
+    if (matches.length < 2) return matches[0];
+    const local = matches.filter(entry => entry.file === file);
+    if (local.length) matches = local;
+    if (matches.length > 1 && file.path) {
+      const directory = file.path.split('/').slice(0, -1);
+      let best = -1;
+      let nearest = [];
+      for (const entry of matches) {
+        const candidate = entry.file.path?.split('/').slice(0, -1) ?? [];
+        let shared = 0;
+        while (shared < candidate.length && candidate[shared] === directory[shared]) shared++;
+        if (shared > best) { best = shared; nearest = []; }
+        if (shared === best) nearest.push(entry);
+      }
+      matches = nearest;
+    }
+    const first = matches[0];
+    if (matches.length === 1 || matches.every(({ reference }) => !reference.member
+      && reference.id === first.reference.id && reference.fallback === first.reference.fallback)) return first;
+    return null;
   }
 
   function xmlText(line, descriptor = textDescriptor(line)) {
@@ -413,7 +449,7 @@
     return entry?.text ?? (descriptor?.fallback || (descriptor?.id ? `{=${descriptor.id}}` : line.text));
   }
 
-  function catalogField(entry, primary) {
+  function catalogField(entry, primary, updateView) {
     const input = element('textarea');
     input.value = entry.text;
     input.readOnly = !entry.span;
@@ -421,7 +457,7 @@
     const label = primary ? 'Texto XML' : `Texto XML · ${entry.language || 'Sin idioma'} · ${entry.id}`;
     const wrapper = field(label, input);
     wrapper.classList.add('catalog-field');
-    wrapper.append(element('small', 'muted mono', [entry.id, entry.language, entry.filename].filter(Boolean).join(' · ')));
+    wrapper.append(element('small', 'muted mono', [entry.id, entry.language, entry.catalog.path ?? entry.filename].filter(Boolean).join(' · ')));
     if (primary) wrapper.append(element('small', 'muted', 'El cambio se aplica a todas las líneas que usan esta entrada.'));
     if (!entry.span) wrapper.append(element('small', 'muted', 'El atributo de texto se muestra en modo de lectura.'));
     input.addEventListener('input', () => {
@@ -442,6 +478,7 @@
       const shown = inspector.querySelector('[data-shown-text]');
       const line = findLine(selectedLine);
       if (shown && line) shown.value = displayText(line);
+      updateView?.();
     });
     return wrapper;
   }
@@ -519,9 +556,6 @@
       visibleText.querySelector('textarea').dataset.shownText = '';
       container.append(visibleText);
     }
-    if (descriptor?.id && !xml.length) {
-      container.append(element('p', 'hint', 'Abre el catálogo XML que contiene «' + descriptor.id + '» para editar su traducción.'));
-    }
     container.append(
       textField(line.computedText ? 'Referencia C#' : 'Texto', line, 'text', {
         max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje',
@@ -532,10 +566,17 @@
         type.className = `line-type ${line.speaker}`;
         type.textContent = speakerOf(line);
       }, template || line.repeat),
-      selectField('Destino', destination, [['', 'Selecciona un estado'], ...destinations], value => { line.destination = value; }, template),
+      selectField('Destino', destination, [['', 'Selecciona un estado'], ...destinations], value => { line.destination = value; }, template && !slot.destinationRange),
     );
-    if (template) container.append(element('p', 'hint', 'Los tokens de esta plantilla se calculan al registrar el diálogo.'));
+    if (!line.computedText || referenceTarget(lineReference(line), line.key)) {
+      container.append(button('Vincular localización', () => bindLocalization(lineTarget(line))));
+    }
+    if (slot?.kind === 'forwarded') container.append(element('p', 'hint', `Llamada a ${slot.origin} · línea ${slot.lineNumber}.`));
+    else if (slot?.kind === 'issue-text') container.append(element('p', 'hint', `Oferta de misión de Bannerlord · ${slot.origin}.`));
+    else if (template) container.append(element('p', 'hint', 'Los tokens de esta plantilla se calculan al registrar el diálogo.'));
     if (line.repeat) container.append(element('p', 'hint', 'Bannerlord repite esta opción para cada elemento elegible.'));
+    const persuasion = persuasionForLine(line);
+    if (persuasion) container.append(button('Ver persuasión', () => showStory('persuasion', persuasion)));
     const otherEntries = xml.filter(entry => entry !== primary);
     if (otherEntries.length) {
       const details = element('details', 'text-catalog');
@@ -544,7 +585,8 @@
       container.append(details);
     }
     const advanced = element('details');
-    const callbackOptions = { max: slot ? 4096 : 240, mono: true, multiline: Boolean(slot) };
+    const readOnlyRegistration = slot?.kind === 'forwarded' || slot?.kind === 'issue-text';
+    const callbackOptions = { max: slot ? 4096 : 240, mono: true, multiline: Boolean(slot), readOnly: readOnlyRegistration };
     advanced.append(element('summary', '', 'Condiciones, acciones e identificadores'),
       textField('Condición', line, 'condition', { ...callbackOptions, placeholder: 'Ej. CanAcceptRequest' }),
       textField('Consecuencia', line, 'consequence', { ...callbackOptions, placeholder: 'Ej. AcceptRequest' }));
@@ -562,7 +604,7 @@
     }
     if (slot?.kind !== 'flow') {
       advanced.append(textField('ID de línea', line, 'key', { mono: true, readOnly: template }),
-        textField('Prioridad', line, 'priority', { max: 12, numeric: true }));
+        textField('Prioridad', line, 'priority', { max: 12, numeric: true, readOnly: readOnlyRegistration }));
     }
     const localization = line.computedText
       ? (descriptor?.id ? textField('Clave de traducción', { localization: descriptor.id }, 'localization', { mono: true, readOnly: true }) : null)
@@ -675,7 +717,7 @@
   }
 
   function download(content, type, filename) {
-    const url = URL.createObjectURL(new Blob([content], { type }));
+    const url = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
     const link = element('a');
     link.download = filename;
     link.href = url;
@@ -685,14 +727,60 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function exportFolder() {
+    const control = $('export-folder');
+    const folder = modFolder;
+    const replacements = new Map();
+    let path;
+    control.disabled = true;
+    try {
+      for (const file of [...opened.map(item => item.csharp).filter(Boolean), ...textSources.filter(file => file.storyEdits?.length)]) {
+        if (!folder.entries.has(file.path)) continue;
+        path = file.path;
+        const source = generateSource(file);
+        if (source !== file.source) replacements.set(path, new Blob([source]));
+      }
+      for (const catalog of catalogs) {
+        path = catalog.path;
+        if (!path) continue;
+        const source = LocalizationCatalog.generate(catalog);
+        if (!folder.entries.has(path) || source !== catalog.source) replacements.set(path, new Blob([source]));
+      }
+      for (const manifest of languageManifests) {
+        path = manifest.path;
+        if (path && (!folder.entries.has(path) || (manifest.original !== undefined && manifest.original !== manifest.source))) {
+          replacements.set(path, new Blob([manifest.source]));
+        }
+      }
+      path = '';
+      control.textContent = 'Preparando ZIP…';
+      const archive = await ModFolder.archive(folder, replacements);
+      download(archive, 'application/zip', `${folder.name}.zip`);
+      notice(`Copia del mod descargada · ${replacements.size} ${replacements.size === 1 ? 'archivo modificado' : 'archivos modificados'}.`);
+    } catch (error) {
+      openModal('No se pudo exportar el mod', element('p', '', [path, error.message].filter(Boolean).join(' · ')));
+    } finally {
+      control.disabled = false;
+      control.textContent = 'Exportar mod (.zip)';
+    }
+  }
+
+  function generateSource(file, preserveUnchanged = true) {
+    const edits = StoryContent.editsFor(file, DialogueProject.csharpString);
+    const item = opened.find(item => item.csharp === file);
+    return item ? DialogueProject.generate(item, preserveUnchanged, edits) : CSharpDialogue.applyEdits(file.source, edits);
+  }
+
   function exportXml() {
-    if (!catalogs.length) return;
+    const files = [...catalogs, ...languageManifests];
+    if (!files.length) return;
     const choices = element('select');
-    const edits = catalogs.map(catalog => catalogEntries(catalog).some(entry => entry.text !== entry.original));
+    const edits = catalogs.map(catalog => LocalizationCatalog.generate(catalog) !== catalog.source);
     const line = findLine(selectedLine);
     const selectedCatalog = line ? displayEntry(xmlText(line), textDescriptor(line))?.catalog : null;
-    for (const [index, catalog] of catalogs.entries()) {
-      const label = [catalog.filename, LocalizationCatalog.read(catalog).language, edits[index] ? 'Editado' : ''].filter(Boolean).join(' · ');
+    for (const [index, catalog] of files.entries()) {
+      const lang = index < catalogs.length ? LocalizationCatalog.read(catalog).language : LocalizationCatalog.readManifest(catalog).language;
+      const label = [catalog.path ?? catalog.filename, lang, edits[index] ? 'Editado' : ''].filter(Boolean).join(' · ');
       const option = element('option', '', label);
       option.value = String(index);
       choices.append(option);
@@ -702,11 +790,312 @@
     choices.value = String(edits[selectedIndex] ? selectedIndex : (editedIndex >= 0 ? editedIndex : Math.max(0, selectedIndex)));
     const actions = element('div', 'modal-actions');
     actions.append(button('Descargar copia XML', () => {
-      const catalog = catalogs[Number(choices.value)];
-      download(LocalizationCatalog.generate(catalog), 'application/xml;charset=utf-8', catalog.filename);
-      notice('Catálogo XML descargado.');
+      const index = Number(choices.value);
+      const file = files[index];
+      const source = index < catalogs.length ? LocalizationCatalog.generate(file) : file.source;
+      download(source, 'application/xml;charset=utf-8', file.filename);
+      notice('Archivo XML descargado.');
     }, 'primary'));
-    openModal('Exportar XML', field('Catálogo', choices), actions);
+    openModal('Exportar XML', field('Archivo XML', choices), actions);
+  }
+
+  function editCatalogs() {
+    const choices = element('select');
+    for (const [index, catalog] of catalogs.entries()) {
+      const option = element('option', '', [catalog.path ?? catalog.filename, LocalizationCatalog.read(catalog).language].filter(Boolean).join(' · '));
+      option.value = String(index);
+      choices.append(option);
+    }
+    const query = element('input');
+    query.type = 'search';
+    const keys = element('select');
+    const editor = element('div');
+    function showEntry() {
+      const entry = catalogEntries(catalogs[Number(choices.value)])[keys.value];
+      editor.replaceChildren(entry ? catalogField(entry, false) : element('p', 'muted', 'Ninguna clave coincide con la búsqueda.'));
+    }
+    function filterKeys() {
+      const pattern = query.value.trim().toLowerCase();
+      const entries = catalogEntries(catalogs[Number(choices.value)]);
+      const options = document.createDocumentFragment();
+      for (const [index, entry] of entries.entries()) {
+        if (pattern && !entry.id.toLowerCase().includes(pattern)) continue;
+        const option = element('option', '', entry.id);
+        option.value = String(index);
+        options.append(option);
+      }
+      keys.replaceChildren(options);
+      keys.disabled = !keys.options.length;
+      showEntry();
+    }
+    choices.addEventListener('change', filterKeys);
+    query.addEventListener('input', filterKeys);
+    keys.addEventListener('change', showEntry);
+    filterKeys();
+    openModal('Catálogos XML', field('Catálogo', choices), field('Buscar clave', query), field('Clave', keys), editor);
+  }
+
+  function referenceTarget(resolved, name, wrap) {
+    if (!resolved) return null;
+    const { file, reference } = resolved;
+    const current = StoryContent.currentText(file, reference);
+    if (!reference.textRange && !current.id) return null;
+    const setKey = reference.textRange ? id => {
+      if (id === current.id && !wrap) return;
+      StoryContent.updateText(file, reference, current.fallback, id, wrap);
+      dirtyStoryFiles.add(file);
+    } : null;
+    return { name, id: current.id, text: current.fallback, setKey };
+  }
+
+  function lineTarget(line) {
+    if (line.computedText) return referenceTarget(lineReference(line), line.key);
+    return { name: line.key, id: line.localization === '!' ? '' : line.localization, text: line.text, setKey(id) {
+      if (line.localization === id) return;
+      line.localization = id;
+      dirtyProjects.add(project);
+    } };
+  }
+
+  function slug(value) {
+    return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  }
+
+  function suggestedKey(target) {
+    if (target.id) return target.id;
+    const name = slug(modFolder?.name ?? project.name) || 'dialogue';
+    const base = `${name.slice(0, 45)}_${slug(target.name).slice(0, 65) || 'texto'}`;
+    const used = new Set(translations.keys());
+    for (const item of opened) for (const line of item.lines) if (line.localization) used.add(line.localization);
+    for (const file of [...opened.map(item => item.csharp).filter(Boolean), ...textSources]) {
+      for (const match of file.source.matchAll(/\{=([A-Za-z0-9_.-]+)\}/g)) used.add(match[1]);
+      for (const edit of file.storyEdits ?? []) if (edit.localization) used.add(edit.localization);
+    }
+    let key = base;
+    for (let suffix = 2; used.has(key); suffix++) key = `${base}_${suffix}`;
+    return key;
+  }
+
+  function localizationPath(path) {
+    const match = /^((?:[^/]+\/)*ModuleData\/Languages)\/(.+\.xml)$/i.exec(path ?? '');
+    return match ? { base: match[1], relative: match[2] } : null;
+  }
+
+  function defaultCatalogPath(lang) {
+    const knownPaths = [...catalogs, ...languageManifests].map(file => file.path).filter(Boolean);
+    const locations = knownPaths.map(path => localizationPath(path)).filter(Boolean);
+    const module = modFolder && [...modFolder.candidates].map(file => file.webkitRelativePath)
+      .filter(path => /\/SubModule\.xml$/i.test(path)).sort((a, b) => a.split('/').length - b.split('/').length)[0];
+    const base = locations[0]?.base ?? (module ? module.replace(/SubModule\.xml$/i, 'ModuleData/Languages')
+      : `${modFolder ? modFolder.name + '/' : ''}ModuleData/Languages`);
+    const other = catalogs.find(file => localizationPath(file.path)?.base === base && LocalizationCatalog.read(file).language === lang);
+    const manifest = languageManifests.find(file => localizationPath(file.path)?.base === base && LocalizationCatalog.readManifest(file).language === lang);
+    const configured = localizationPath(other?.path ?? manifest?.path)?.relative.split('/');
+    const known = { 'Español (LA)': 'SP', 'Français': 'FR', Deutsch: 'DE', Italiano: 'IT', 'Português (BR)': 'BR',
+      'Русский': 'RU', 'Polski': 'PL', 'Türkçe': 'TR', '日本語': 'JP', '한국어': 'KO', '简体中文': 'CNs', '繁體中文': 'CNt' };
+    const languageFolder = Object.hasOwn(known, lang) ? known[lang] : slug(lang).slice(0, 12).toUpperCase();
+    const directory = lang === 'English' ? '' : `${(configured?.length > 1 ? configured[0] : languageFolder) || 'LANG'}/`;
+    const name = `std_${slug(modFolder?.name ?? project.name).slice(0, 45) || 'mod'}_dialogue_editor`;
+    let path = `${base}/${directory}${name}.xml`;
+    const used = new Set([...knownPaths, ...(modFolder?.entries.keys() ?? [])].map(value => value.toLowerCase()));
+    for (let suffix = 2; used.has(path.toLowerCase()); suffix++) path = `${base}/${directory}${name}_${suffix}.xml`;
+    return modFolder ? path.slice(modFolder.name.length + 1) : path;
+  }
+
+  function newCatalogLocation(path) {
+    path = path.trim().replaceAll('\\', '/');
+    if (path.length > 500 || path.split('/').some(part => !part || /^\s|[.\s]$|[\x00-\x1F<>:"|?*]/.test(part)
+      || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)) || !localizationPath(path) || /\/language_data\.xml$/i.test(path)) {
+      throw new Error('Usa una ruta XML dentro de ModuleData/Languages, con un nombre distinto de language_data.xml.');
+    }
+    const full = modFolder ? `${modFolder.name}/${path}` : path;
+    const destination = full.toLowerCase();
+    const paths = [...catalogs.map(file => file.path), ...(modFolder?.entries.keys() ?? [])];
+    if (paths.some(value => {
+      const existing = value?.toLowerCase();
+      return existing && (existing === destination || destination.startsWith(existing + '/') || existing.startsWith(destination + '/'));
+    })) throw new Error('La ruta coincide con un archivo o carpeta existente. Elige otro destino.');
+    return { filename: path.split('/').at(-1), path: full };
+  }
+
+  function registerCatalog(catalog) {
+    const location = localizationPath(catalog.path);
+    const lang = LocalizationCatalog.read(catalog).language;
+    if (!location || !lang) return languageManifests;
+    const { base, relative } = location;
+    const english = lang === 'English';
+    if (!english && !relative.includes('/')) throw new Error('Indica una subcarpeta de idioma, como ModuleData/Languages/SP/mi_catalogo.xml.');
+    const manifestPath = `${base}/language_data.xml`;
+    const registrations = [[manifestPath, 'English', english ? relative : '']];
+    if (!english) registrations.push([`${base}/${relative.split('/')[0]}/language_data.xml`, lang, relative]);
+    const manifests = [...languageManifests];
+    for (const [path, id, xmlPath] of registrations) {
+      let index = manifests.findIndex(file => file.path?.toLowerCase() === path.toLowerCase());
+      if (index < 0 && modFolder && [...modFolder.entries.keys()].some(file => file.toLowerCase() === path.toLowerCase())) {
+        throw new Error('No se puede actualizar el registro de idioma en «' + path + '». Revisa ese XML.');
+      }
+      if (index < 0 && !modFolder) {
+        const loose = manifests.filter(file => !file.path && LocalizationCatalog.readManifest(file).language === id);
+        if (loose.length === 1) index = manifests.indexOf(loose[0]);
+      }
+      const previous = manifests[index];
+      const result = LocalizationCatalog.manifest(previous?.path ?? path, id, xmlPath, previous);
+      if (index < 0) manifests.push(result);
+      else manifests[index] = result;
+    }
+    return manifests;
+  }
+
+  function bindLocalization(target, restore) {
+    if (!target) return;
+    const choose = element('select');
+    const key = element('input', 'mono');
+    const dictionary = element('datalist');
+    const input = element('textarea');
+    const settings = element('div', 'localization-settings');
+    const lang = element('input');
+    const path = element('input', 'mono');
+    const upload = element('input');
+    upload.type = 'file';
+    upload.accept = '.xml,application/xml,text/xml';
+    const uploadField = field('Archivo del catálogo', upload);
+    const error = element('p', 'binding-error');
+    error.setAttribute('role', 'alert');
+    const cancel = restore ?? (() => modal.close());
+    const available = catalog => catalogEntries(catalog).some(entry => entry.id === target.id);
+    const preferred = catalogs.find(catalog => LocalizationCatalog.read(catalog).language === language && available(catalog))
+      ?? catalogs.find(catalog => LocalizationCatalog.read(catalog).language === language && LocalizationCatalog.read(catalog).container)
+      ?? catalogs.find(available) ?? catalogs.find(catalog => LocalizationCatalog.read(catalog).container);
+    for (const [index, catalog] of catalogs.entries()) {
+      const label = [catalog.path ?? catalog.filename, LocalizationCatalog.read(catalog).language].filter(Boolean).join(' · ');
+      const option = element('option', '', label);
+      option.value = String(index);
+      choose.append(option);
+    }
+    const option = element('option', '', 'Crear catálogo XML…');
+    option.value = 'new';
+    choose.append(option);
+    const importOption = element('option', '', 'Cargar catálogo XML…');
+    importOption.value = 'import';
+    choose.append(importOption);
+    choose.value = preferred ? String(catalogs.indexOf(preferred)) : 'new';
+    dictionary.id = 'localization-keys';
+    key.setAttribute('list', dictionary.id);
+    key.maxLength = 180;
+    key.spellcheck = false;
+    key.readOnly = !target.setKey;
+    key.value = suggestedKey(target);
+    input.value = target.text;
+    lang.value = language || 'English';
+    lang.maxLength = 100;
+    path.maxLength = 500;
+    path.spellcheck = false;
+    let newLanguage = lang.value;
+    let incoming;
+    let automaticPath = defaultCatalogPath(lang.value);
+    path.value = automaticPath;
+    settings.append(uploadField, field('Idioma de Bannerlord', lang), field('Ruta relativa al mod', path));
+    const details = element('p', 'hint');
+    const createText = field('Texto de la entrada', input);
+    const actions = element('div', 'modal-actions');
+    const apply = button('Vincular entrada', save, 'primary');
+    let existing;
+    const chosenCatalog = () => choose.value === 'import' ? incoming : catalogs[choose.value];
+    function refresh() {
+      const catalog = chosenCatalog();
+      const importingCatalog = choose.value === 'import';
+      existing = catalog && catalogEntries(catalog).find(entry => entry.id === key.value.trim());
+      settings.hidden = choose.value !== 'new' && !importingCatalog;
+      uploadField.hidden = !importingCatalog;
+      lang.readOnly = importingCatalog;
+      createText.hidden = Boolean(existing);
+      apply.disabled = importingCatalog && !incoming;
+      details.textContent = existing ? existing.text : (apply.disabled ? 'Selecciona el catálogo que quieres incorporar.' : 'Se añadirá una entrada con esta clave.');
+      apply.textContent = existing ? 'Vincular entrada' : 'Crear y vincular entrada';
+      error.hidden = true;
+    }
+    function rebuildKeys() {
+      const catalog = chosenCatalog();
+      const choices = document.createDocumentFragment();
+      for (const entry of catalog ? catalogEntries(catalog) : []) {
+        const option = element('option');
+        option.value = entry.id;
+        option.label = entry.text.split('\n')[0].slice(0, 90);
+        choices.append(option);
+      }
+      dictionary.replaceChildren(choices);
+      refresh();
+    }
+    function resetPath() {
+      lang.value = choose.value === 'import' ? (incoming ? LocalizationCatalog.read(incoming).language : '') : newLanguage;
+      const suggested = defaultCatalogPath(lang.value || newLanguage);
+      automaticPath = choose.value === 'import' && incoming ? suggested.replace(/[^/]+$/, () => incoming.filename) : suggested;
+      path.value = automaticPath;
+      rebuildKeys();
+    }
+    function save() {
+      const id = key.value.trim();
+      try {
+        if ((!existing || (target.setKey && id !== target.id)) && !LocalizationCatalog.keyPattern.test(id)) {
+          throw new Error('Introduce una clave válida con letras, números, puntos, guiones o guiones bajos.');
+        }
+        const isNew = choose.value === 'new' || choose.value === 'import';
+        const location = isNew && newCatalogLocation(path.value);
+        const catalog = choose.value === 'new' ? LocalizationCatalog.create(location.filename, location.path, lang.value.trim())
+          : (choose.value === 'import' ? { ...incoming, ...location } : chosenCatalog());
+        const languageId = LocalizationCatalog.read(catalog).language;
+        const matches = (translations.get(id) ?? []).filter(entry => entry.language === languageId && entry !== existing);
+        if (!existing && matches.length) {
+          throw new Error('Esa clave ya existe en otro catálogo del mismo idioma. Elige ese catálogo para vincularla.');
+        }
+        if (existing && matches.some(entry => entry.text !== existing.text)) throw new Error('La clave tiene textos distintos en catálogos del mismo idioma. Usa una clave única para este texto.');
+        const manifests = registerCatalog(catalog);
+        if (!existing) LocalizationCatalog.addEntry(catalog, id, input.value);
+        target.setKey?.(id);
+        if (isNew || !existing || manifests.some((file, index) => file !== languageManifests[index])) dirtyCatalogs.add(catalog);
+        languageManifests = manifests;
+        setCatalogs(isNew ? [...catalogs, catalog] : catalogs, languageId || language);
+        metadata();
+        renderGraph();
+        renderInspector();
+        cancel();
+        notice(`Clave «${id}» vinculada.`);
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+      }
+    }
+    choose.addEventListener('change', resetPath);
+    key.addEventListener('input', refresh);
+    lang.addEventListener('change', () => {
+      newLanguage = lang.value.trim();
+      const next = defaultCatalogPath(lang.value.trim());
+      if (!path.value || path.value === automaticPath) path.value = next;
+      automaticPath = next;
+    });
+    upload.addEventListener('change', async () => {
+      const file = upload.files[0];
+      incoming = undefined;
+      resetPath();
+      if (!file) return;
+      try {
+        if (file.size > 3_000_000) throw new Error('El catálogo XML supera el tamaño admitido.');
+        const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+        if (upload.files[0] !== file) return;
+        const candidate = { filename: file.name, source };
+        if (!LocalizationCatalog.read(candidate).language) throw new Error('El catálogo debe declarar su idioma en la etiqueta tag.');
+        incoming = candidate;
+        if (choose.value === 'import') resetPath();
+      } catch (failure) {
+        if (choose.value !== 'import' || upload.files[0] !== file) return;
+        error.textContent = failure.message;
+        error.hidden = false;
+      }
+    });
+    actions.append(button('Volver', cancel), apply);
+    rebuildKeys();
+    openModal('Vincular localización', field('Catálogo XML', choose), settings, field('Clave de localización', key), dictionary,
+      createText, details, error, actions);
   }
 
   function fileName() {
@@ -717,7 +1106,7 @@
     if (DialogueProject.validate(project).errors.length) { showValidation(); return; }
     let code;
     try {
-      code = DialogueProject.generate(project);
+      code = project.csharp ? generateSource(project.csharp, false) : DialogueProject.generate(project);
     } catch (error) {
       openModal('No se pudo exportar C#', element('p', '', error.message));
       return;
@@ -744,6 +1133,199 @@
       ? `Se descargará una copia completa del archivo activo como ${filename}. Guardar JSON incluye las fuentes abiertas.`
       : 'Pega este método en la clase que registra la conversación. Si la clase ya tiene un método AddDialogs, integra o sustituye sus líneas.';
     openModal('Exportar C#', element('p', 'hint', hint), pre, actions);
+  }
+
+  const storySections = { popups: 'Ventanas', quests: 'Misiones', persuasion: 'Persuasión' };
+
+  function storyText(field) {
+    const resolved = resolveReference(field.reference, field.file, field.owner);
+    const reference = resolved && StoryContent.currentText(resolved.file, resolved.reference);
+    const fallback = reference?.fallback;
+    const entries = reference?.id ? translations.get(reference.id) ?? [] : [];
+    const localized = displayEntry(entries, { fallback });
+    return { resolved, reference, fallback, entries, shown: localized?.text ?? fallback ?? field.expression ?? '' };
+  }
+
+  function storyTitle(kind, item) {
+    const field = item.fields.find(field => field.label === (kind === 'persuasion' ? 'Pregunta' : 'Título'))
+      ?? (kind === 'popups' ? item.fields.find(field => field.label === 'Texto de la ventana') : undefined);
+    const description = field && storyText(field).shown;
+    return description ? description.split('\n')[0].slice(0, 100) : item.name;
+  }
+
+  function sourceLocation(file, line) {
+    return [file.path ?? file.filename, line && 'línea ' + line].filter(Boolean).join(' · ');
+  }
+
+  function storyField(item, updateView, restore) {
+    const { resolved, reference, fallback, entries, shown } = storyText(item);
+    const properties = element('div', 'story-field');
+    const file = resolved?.file ?? item.file;
+    const position = reference?.textRange?.start;
+    const line = position === undefined ? item.line : file.source.slice(0, position).split(/\r\n|\r|\n/).length;
+    properties.append(element('p', 'muted mono', sourceLocation(file, line)));
+    if (reference?.id) properties.append(element('p', 'muted mono', reference.id));
+    const primary = entries.find(entry => entry.language === language) ?? entries.find(entry => !entry.language);
+    if (primary) properties.append(catalogField(primary, true, updateView));
+    const input = element('textarea');
+    input.value = position === undefined ? (fallback || item.expression || shown) : fallback;
+    input.maxLength = 10000;
+    input.readOnly = position === undefined;
+    properties.append(field(input.readOnly ? 'Referencia C#' : 'Texto C#', input));
+    if (!input.readOnly) {
+      input.addEventListener('input', () => {
+        StoryContent.updateText(file, resolved.reference, input.value);
+        dirtyStoryFiles.add(file);
+        metadata();
+        renderGraph();
+        updateView();
+      });
+      properties.append(button('Descargar C# de este texto', () => {
+        try {
+          download(generateSource(file), 'text/plain;charset=utf-8', file.filename.replace(/\.cs$/i, '.editado.cs'));
+          notice('Copia C# descargada.');
+        } catch (error) { notice(error.message); }
+      }));
+    }
+    const target = () => referenceTarget(resolved, item.label, item.wrapForLocalization);
+    if (target()) properties.append(button('Vincular localización', () => bindLocalization(target(), restore)));
+    const other = entries.filter(entry => entry !== primary);
+    if (other.length) {
+      const details = element('details', 'text-catalog');
+      details.append(element('summary', '', 'Otras traducciones'), ...other.map(entry => catalogField(entry, false, updateView)));
+      properties.append(details);
+    }
+    return properties;
+  }
+
+  function showStory(kind, selected, selectedField = '0') {
+    const sections = Object.keys(storySections).filter(key => content[key].length);
+    if (!sections.length) return;
+    if (!sections.includes(kind)) kind = sections[0];
+    const items = content[kind];
+    const tabs = element('div', 'story-tabs');
+    for (const key of sections) {
+      const tab = button(storySections[key], () => showStory(key), key === kind ? 'primary' : '');
+      tab.setAttribute('aria-pressed', String(key === kind));
+      tabs.append(tab);
+    }
+    const chooseItem = element('select');
+    for (const [index, item] of items.entries()) {
+      const extra = kind === 'quests' ? item.name : 'línea ' + item.line;
+      const option = element('option', '', `${storyTitle(kind, item)} · ${extra}`);
+      option.value = String(index);
+      chooseItem.append(option);
+    }
+    chooseItem.value = String(Math.max(0, items.indexOf(selected)));
+    const panel = element('div', 'story-panel');
+    function renderItem(activeField = '0') {
+      const item = items[Number(chooseItem.value)];
+      const location = element('p', 'muted mono', sourceLocation(item.file, item.line));
+      const card = element('div');
+      panel.replaceChildren(location);
+      const updateView = () => {
+        const extra = kind === 'quests' ? item.name : 'línea ' + item.line;
+        chooseItem.selectedOptions[0].textContent = `${storyTitle(kind, item)} · ${extra}`;
+      };
+      if (kind === 'quests') {
+        const dialogue = opened.find(project => project.csharp === item.file);
+        if (dialogue) panel.append(button('Ver diálogos del archivo', () => { modal.close(); load(dialogue); }));
+      }
+      if (kind === 'persuasion') {
+        const difficulty = item.settings.difficulty.split('.').at(-1) || 'Medium';
+        panel.append(element('p', 'hint', `Dificultad ${difficulty} · Meta ${item.settings.goalValue}`));
+        if (item.tasks.some(task => task.options.length)) panel.append(button('Probar persuasión', () => previewPersuasion(item, () => showStory(kind, item))));
+      }
+      if (kind === 'popups') {
+        panel.append(button('Previsualizar ventana', () => {
+          const body = element('div', 'story-popup');
+          const actions = element('div', 'modal-actions');
+          for (const field of item.fields) {
+            const text = storyText(field).shown;
+            if (field.label.startsWith('Botón')) actions.append(button(text, () => showStory(kind, item)));
+            else body.append(element(field.label === 'Título' ? 'h3' : 'p', '', text));
+          }
+          if (!actions.children.length) actions.append(button('Volver', () => showStory(kind, item)));
+          openModal('Vista previa de ventana', body, actions);
+        }));
+      }
+      if (!item.fields.length) return;
+      const chooseField = element('select');
+      for (const [index, field] of item.fields.entries()) {
+        const detail = storyText(field).reference?.id || field.reference?.member;
+        const option = element('option', '', [field.label, detail].filter(Boolean).join(' · '));
+        option.value = String(index);
+        chooseField.append(option);
+      }
+      const renderField = () => {
+        const field = item.fields[Number(chooseField.value)];
+        card.replaceChildren(storyField(field, updateView, () => showStory(kind, item, chooseField.value)));
+        if (field.skill) card.prepend(element('p', 'hint', [field.skill, field.trait, field.strength].filter(Boolean).map(value => value.split('.').at(-1)).join(' · ')));
+      };
+      chooseField.value = activeField;
+      chooseField.addEventListener('change', renderField);
+      panel.append(field('Texto', chooseField), card);
+      renderField();
+    }
+    chooseItem.addEventListener('change', () => renderItem());
+    renderItem(selectedField);
+    openModal('Contenido del mod', tabs, field({ popups: 'Ventana', quests: 'Misión', persuasion: 'Secuencia' }[kind], chooseItem), panel);
+  }
+
+  function persuasionForLine(line) {
+    const method = /^(?:this\.)?([A-Za-z_]\w*)$/.exec(line.consequence.trim())?.[1];
+    const matches = content.persuasion.filter(item => item.name === method);
+    return matches.find(item => item.file === project.csharp) ?? (matches.length === 1 ? matches[0] : null);
+  }
+
+  function previewPersuasion(item, onBack) {
+    const panel = element('div', 'story-panel');
+    const number = value => value && /^[+-]?\d+(?:\.\d*)?[fF]?$/.test(value) ? Number(value.replace(/[fF]$/, '')) : undefined;
+    const settings = item.settings;
+    const goal = number(settings.goalValue);
+    const initial = number(settings.initialProgress);
+    const outcomes = [['Éxito', number(settings.successValue)], ['Éxito crítico', number(settings.criticalSuccessValue)],
+      ['Fallo', 0], ['Fallo crítico', -number(settings.criticalFailValue)]];
+    if (!Number.isFinite(goal) || goal <= 0 || !Number.isFinite(initial) || initial < 0 || outcomes.some(([, delta]) => !Number.isFinite(delta))) {
+      openModal('Probar persuasión', element('p', 'hint', 'La meta o la puntuación inicial depende de la partida.'), button('Volver', onBack));
+      return;
+    }
+    let taskIndex = 0;
+    let score = Math.min(initial, goal);
+    let used = new Set();
+    const outcome = element('select');
+    for (const [index, [label]] of outcomes.entries()) {
+      const option = element('option', '', label);
+      option.value = String(index);
+      outcome.append(option);
+    }
+    const outcomeField = field('Resultado del intento', outcome);
+    function draw() {
+      const task = item.tasks[taskIndex];
+      const choices = task?.options.filter(option => !option.blocked && !used.has(option)) ?? [];
+      panel.replaceChildren(element('p', 'hint', `Progreso ${score} / ${goal}`));
+      const question = task?.fields.find(field => field.label === 'Pregunta');
+      if (question) panel.append(element('p', 'preview-line', storyText(question).shown));
+      if (score >= goal || !choices.length) {
+        const success = score >= goal;
+        panel.append(element('p', 'inspector-caption', success ? 'Persuasión lograda' : 'Persuasión fallida'));
+        const response = task?.fields.find(field => field.label === 'Fallo final');
+        if (!success && response) panel.append(element('p', 'preview-line', storyText(response).shown));
+        panel.append(button('Reiniciar persuasión', () => { score = Math.min(initial, goal); taskIndex = 0; used = new Set(); draw(); }));
+        return;
+      }
+      const options = element('div', 'preview-options');
+      for (const option of choices) options.append(button(storyText(option).shown, () => {
+        const [, delta] = outcomes[Number(outcome.value)];
+        score = Math.min(goal, Math.max(0, score + delta));
+        used.add(option);
+        if (taskIndex + 1 < item.tasks.length && task.options.every(option => option.blocked || used.has(option))) taskIndex++;
+        draw();
+      }));
+      panel.append(outcomeField, options);
+    }
+    openModal('Probar persuasión', element('p', 'hint', 'Elige el resultado de cada intento para simular el progreso.'), panel, button('Volver', onBack));
+    draw();
   }
 
   function play() {
@@ -794,6 +1376,14 @@
       const follow = line => {
         history.push(line);
         current = line.destination;
+        const persuasion = persuasionForLine(line);
+        if (persuasion?.tasks.some(task => task.options.length)) {
+          previewPersuasion(persuasion, () => {
+            openModal('Probar diálogo', conditions, preview, actions);
+            drawPreview(true);
+          });
+          return;
+        }
         drawPreview(true);
       };
       if (npc) {
@@ -831,9 +1421,9 @@
 
   function renderSources() {
     const picker = $('source-picker');
-    picker.hidden = opened.length < 2;
+    picker.hidden = opened.length < 2 && !project.csharp?.path;
     picker.replaceChildren(...opened.map((item, index) => {
-      const option = element('option', '', item.csharp?.filename ?? item.name);
+      const option = element('option', '', item.csharp?.path ?? item.csharp?.filename ?? item.name);
       option.value = String(index);
       return option;
     }));
@@ -845,7 +1435,7 @@
   }
 
   function catalogKey(catalog) {
-    return catalog.filename + '\0' + LocalizationCatalog.read(catalog).language;
+    return (catalog.path ?? catalog.filename) + '\0' + LocalizationCatalog.read(catalog).language;
   }
 
   function setCatalogs(files, preferred = language) {
@@ -868,7 +1458,8 @@
     for (const catalog of dirtyCatalogs) {
       if (!files.includes(catalog)) dirtyCatalogs.delete(catalog);
     }
-    $('export-xml').hidden = !catalogs.length;
+    $('export-xml').hidden = !catalogs.length && !languageManifests.length;
+    $('edit-catalogs').hidden = !catalogs.length;
     translations = index;
     xmlVariants = variants;
     const options = [...languages];
@@ -894,8 +1485,10 @@
 
   function setTextSources(helpers) {
     const index = new Map();
-    for (const file of [...opened.map(item => item.csharp).filter(Boolean), ...helpers]) {
-      for (const entry of sourceEntries(file)) {
+    const files = [...opened.map(item => item.csharp).filter(Boolean), ...helpers];
+    for (const file of files) {
+      for (const member of sourceEntries(file)) {
+        const entry = { ...member, file };
         const key = entry.name + ':' + (entry.arity ?? 'field');
         for (const name of [entry.owner + '.' + key, key]) {
           if (!index.has(name)) index.set(name, []);
@@ -905,10 +1498,17 @@
     }
     textSources = helpers;
     textMembers = index;
+    content = StoryContent.collect(files, sourceEntries);
+    $('story-content').hidden = !Object.values(content).some(items => items.length);
+    for (const file of dirtyStoryFiles) if (!files.includes(file)) dirtyStoryFiles.delete(file);
   }
 
-  function openDocuments(files, xml = [], active = 0, helpers = [], preferred = '') {
+  function openDocuments(files, xml = [], active = 0, helpers = [], preferred = '', folder = null, manifests = []) {
     opened = files;
+    modFolder = folder;
+    languageManifests = manifests;
+    $('export-folder').hidden = !folder;
+    $('export-code').classList.toggle('primary', !folder);
     setCatalogs(xml, preferred);
     setTextSources(helpers);
     dirtyProjects.clear();
@@ -916,8 +1516,75 @@
   }
 
   function replaceProject(action) {
-    if (dirtyProjects.size || dirtyCatalogs.size) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
+    if (dirtyProjects.size || dirtyCatalogs.size || dirtyStoryFiles.size) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
     else action();
+  }
+
+  async function readSources(files, folder) {
+    const projects = [];
+    const xml = [];
+    const manifests = [];
+    const helpers = [];
+    const warnings = [];
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    for (const file of files) {
+      const path = folder ? file.webkitRelativePath : undefined;
+      const label = path ?? file.name;
+      try {
+        const isXml = /\.xml$/i.test(file.name);
+        if (!isXml && !/\.cs$/i.test(file.name)) throw new Error('Formato compatible: .cs, .json o .xml.');
+        if (file.size > (isXml ? 3_000_000 : 2_000_000)) {
+          throw new Error(isXml ? 'El catálogo XML supera el tamaño admitido.' : 'El archivo C# supera el tamaño admitido.');
+        }
+        const source = decoder.decode(await file.arrayBuffer());
+        const fileSource = { filename: file.name, source };
+        if (path) fileSource.path = path;
+        if (isXml) {
+          if (/^language_data\.xml$/i.test(file.name)
+            && new DOMParser().parseFromString(source, 'application/xml').documentElement.localName === 'LanguageData') {
+            LocalizationCatalog.readManifest(fileSource);
+            manifests.push(fileSource);
+            continue;
+          }
+          try { catalogEntries(fileSource); } catch (error) {
+            if (folder && /no contiene entradas de texto reconocibles/.test(error.message)) continue;
+            throw error;
+          }
+          xml.push(fileSource);
+          continue;
+        }
+        try {
+          const data = CSharpDialogue.importFile(source, file.name);
+          if (path) data.csharp.path = path;
+          projects.push(data);
+          for (const message of CSharpDialogue.registrations(data.csharp).warnings) warnings.push(label + ' · ' + message);
+        } catch (error) {
+          const members = sourceEntries(fileSource);
+          const auxiliary = members.some(entry => entry.reference.id || entry.reference.fallback) || StoryContent.isRelevant(fileSource, members);
+          if (auxiliary) helpers.push(fileSource);
+          if (!/No se encontraron registros/.test(error.message) || (!auxiliary && !folder && files.length === 1)) throw error;
+        }
+      } catch (error) {
+        warnings.push(label + ' · ' + error.message);
+      }
+    }
+    return { projects, xml, manifests, helpers, warnings };
+  }
+
+  function reportImport({ projects, xml, manifests, helpers, warnings }, folder) {
+    const loaded = [];
+    if (folder) loaded.push(folder.name);
+    if (projects.length) loaded.push(projects.length === 1 ? '1 archivo C#' : projects.length + ' archivos C#');
+    if (xml.length) loaded.push(xml.length === 1 ? '1 catálogo XML' : xml.length + ' catálogos XML');
+    if (manifests.length && !xml.length) loaded.push(manifests.length === 1 ? '1 registro de idioma' : manifests.length + ' registros de idioma');
+    if (helpers.length) loaded.push(helpers.length === 1 ? '1 fuente de texto C#' : helpers.length + ' fuentes de texto C#');
+    const summary = loaded.join(' · ');
+    if (!warnings.length && (!folder || projects.length)) { notice(summary); return; }
+    const list = element('ul', 'error-list');
+    for (const message of warnings) list.append(element('li', '', message));
+    const hint = folder && !projects.length
+      ? element('p', '', 'Puedes consultar los textos detectados en Contenido del mod o Catálogos XML.') : null;
+    openModal(warnings.length ? 'Importación parcial' : 'Carpeta abierta', element('p', '', summary), ...[hint, warnings.length ? list : null].filter(Boolean));
   }
 
   board.addEventListener('pointerdown', event => {
@@ -988,7 +1655,7 @@
     renderGraph();
   });
   window.addEventListener('beforeunload', event => {
-    if (!dirtyProjects.size && !dirtyCatalogs.size) return;
+    if (!dirtyProjects.size && !dirtyCatalogs.size && !dirtyStoryFiles.size) return;
     event.preventDefault();
     event.returnValue = true;
   });
@@ -1001,13 +1668,30 @@
   });
   $('new-project').addEventListener('click', () => replaceProject(() => openDocuments([DialogueProject.fresh()])));
   $('load-demo').addEventListener('click', () => replaceProject(() => openDocuments([DialogueProject.demo()])));
-  $('open-project').addEventListener('click', () => $('project-file').click());
-  $('project-file').addEventListener('change', async event => {
+  $('open-project').addEventListener('click', () => { if (!importing) $('project-file').click(); });
+  $('open-folder').addEventListener('click', () => { if (!importing) $('mod-folder').click(); });
+  $('open-folder').hidden = !('webkitdirectory' in $('mod-folder'));
+  async function importSelection(event, asFolder = false) {
     const input = event.target;
     const files = [...input.files];
     input.value = '';
-    if (!files.length) return;
+    if (!files.length || importing) return;
+    importing = true;
+    $('open-project').disabled = $('open-folder').disabled = true;
     try {
+      if (asFolder) {
+        const folder = ModFolder.read(files);
+        const result = await readSources(folder.candidates, folder);
+        const { projects, xml, helpers, manifests, warnings } = result;
+        if (!projects.length && !xml.length && !Object.values(StoryContent.collect(helpers, sourceEntries)).some(items => items.length)) {
+          throw new Error(warnings[0] || 'La carpeta no contiene diálogos, contenido narrativo ni catálogos XML reconocibles.');
+        }
+        replaceProject(() => {
+          openDocuments(projects.length ? projects : [{ ...DialogueProject.fresh(), name: folder.name.slice(0, 100) }], xml, 0, helpers, language, folder, manifests);
+          reportImport(result, folder);
+        });
+        return;
+      }
       if (files.length > 350 || files.reduce((size, file) => size + file.size, 0) > 90_000_000) throw new Error('La selección supera el tamaño admitido.');
       if (files.some(file => /\.json$/i.test(file.name))) {
         if (files.length !== 1) throw new Error('Abre el proyecto JSON de forma individual.');
@@ -1015,15 +1699,21 @@
         const data = JSON.parse(source);
         if (data?.workspace === 1) {
           if (!Array.isArray(data.projects) || !data.projects.length || data.projects.length > 350 || !Array.isArray(data.catalogs)
-            || !Number.isInteger(data.active) || (data.textSources !== undefined && !Array.isArray(data.textSources))) {
+            || !Number.isInteger(data.active) || (data.textSources !== undefined && !Array.isArray(data.textSources))
+            || (data.languageManifests !== undefined && !Array.isArray(data.languageManifests))) {
             throw new Error('El espacio de trabajo JSON no es válido.');
           }
           const projects = data.projects.map(item => DialogueProject.importProject(JSON.stringify(item)));
           const helpers = data.textSources ?? [];
+          const manifests = data.languageManifests ?? [];
           data.catalogs.forEach(catalogEntries);
-          helpers.forEach(sourceEntries);
+          manifests.forEach(LocalizationCatalog.readManifest);
+          for (const file of helpers) {
+            sourceEntries(file);
+            StoryContent.editsFor(file, DialogueProject.csharpString);
+          }
           replaceProject(() => {
-            openDocuments(projects, data.catalogs, data.active, helpers, data.language);
+            openDocuments(projects, data.catalogs, data.active, helpers, data.language, null, manifests);
             notice('Proyecto abierto.');
           });
         } else {
@@ -1032,66 +1722,35 @@
         }
         return;
       }
-      const projects = [];
-      const xml = [];
-      const helpers = [];
-      const warnings = [];
-      for (const file of files) {
-        try {
-          if (/\.xml$/i.test(file.name)) {
-            if (file.size > 3_000_000) throw new Error('El catálogo XML supera el tamaño admitido.');
-            const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
-            const catalog = { filename: file.name, source };
-            if (/^language_data\.xml$/i.test(file.name)
-              && new DOMParser().parseFromString(catalog.source, 'application/xml').documentElement.localName === 'LanguageData') continue;
-            catalogEntries(catalog);
-            xml.push(catalog);
-          } else if (/\.cs$/i.test(file.name)) {
-            if (file.size > 2_000_000) throw new Error('El archivo C# supera el tamaño admitido.');
-            const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
-            const fileSource = { filename: file.name, source };
-            try {
-              const data = CSharpDialogue.importFile(source, file.name);
-              projects.push(data);
-              warnings.push(...CSharpDialogue.registrations(data.csharp).warnings.map(message => file.name + ' · ' + message));
-            } catch (error) {
-              if (!/No se encontraron registros/.test(error.message)
-                || !sourceEntries(fileSource).some(entry => entry.reference.id || entry.reference.fallback)) throw error;
-              helpers.push(fileSource);
-            }
-          } else {
-            throw new Error('Formato compatible: .cs, .json o .xml.');
-          }
-        } catch (error) {
-          if (!/No se encontraron registros/.test(error.message) || files.length === 1) warnings.push(file.name + ' · ' + error.message);
-        }
+      const result = await readSources(files, null);
+      const { projects, xml, manifests, helpers, warnings } = result;
+      if (!projects.length && !xml.length && !manifests.length && !helpers.length) throw new Error(warnings[0] || 'No se encontraron registros de diálogo ni catálogos XML.');
+      if (modFolder) {
+        replaceProject(() => {
+          openDocuments(projects.length ? projects : [DialogueProject.fresh()], xml, 0, helpers, language, null, manifests);
+          reportImport(result);
+        });
+        return;
       }
-      if (!projects.length && !xml.length && !helpers.length) throw new Error(warnings[0] || 'No se encontraron registros de diálogo ni catálogos XML.');
       const mergedHelpers = [...new Map([...textSources, ...helpers].map(file => [file.filename, file])).values()];
-      function report() {
-        const loaded = [];
-        if (projects.length) loaded.push(projects.length === 1 ? '1 archivo C#' : projects.length + ' archivos C#');
-        if (xml.length) loaded.push(xml.length === 1 ? '1 catálogo XML' : xml.length + ' catálogos XML');
-        if (helpers.length) loaded.push(helpers.length === 1 ? '1 fuente de texto C#' : helpers.length + ' fuentes de texto C#');
-        const summary = loaded.join(' · ');
-        if (!warnings.length) { notice(summary); return; }
-        const list = element('ul', 'error-list');
-        list.append(...warnings.map(message => element('li', '', message)));
-        openModal('Importación parcial', element('p', '', summary), list);
-      }
       if (projects.length) {
-        replaceProject(() => { openDocuments(projects, xml.length ? xml : catalogs, 0, mergedHelpers, language); report(); });
+        replaceProject(() => {
+          openDocuments(projects, xml.length ? xml : catalogs, 0, mergedHelpers, language, null, xml.length || manifests.length ? manifests : languageManifests);
+          reportImport(result);
+        });
       } else {
         const filesByName = new Map([...catalogs, ...xml].map(catalog => [catalogKey(catalog), catalog]));
         const replacesEdits = [...dirtyCatalogs].some(catalog => filesByName.get(catalogKey(catalog)) !== catalog);
         const apply = () => {
+          const manifestKey = file => file.path ?? LocalizationCatalog.readManifest(file).language;
+          languageManifests = [...new Map([...languageManifests, ...manifests].map(file => [manifestKey(file), file])).values()];
           setCatalogs([...filesByName.values()]);
           setTextSources(mergedHelpers);
           dirtyProjects.add(project);
           metadata();
           renderGraph();
           renderInspector();
-          report();
+          reportImport(result);
         };
         if (replacesEdits) confirmAction('Reemplazar catálogo', 'Se perderán las traducciones sin guardar de los catálogos reemplazados.', apply);
         else apply();
@@ -1099,20 +1758,30 @@
     } catch (error) {
       const detail = error instanceof SyntaxError ? 'El archivo no contiene JSON válido.' : error.message;
       openModal('No se pudo abrir el proyecto', element('p', '', detail));
+    } finally {
+      importing = false;
+      $('open-project').disabled = $('open-folder').disabled = false;
     }
-  });
+  }
+  $('project-file').addEventListener('change', importSelection);
+  $('mod-folder').addEventListener('change', event => importSelection(event, true));
   $('save-project').addEventListener('click', () => {
-    const data = opened.length > 1 || catalogs.length || textSources.length
+    const data = opened.length > 1 || catalogs.length || languageManifests.length || textSources.length
       ? { workspace: 1, projects: opened, catalogs: catalogs.map(catalog => ({
-        filename: catalog.filename, source: LocalizationCatalog.generate(catalog),
-      })), textSources, language, active: opened.indexOf(project) } : project;
+        filename: catalog.filename, path: catalog.path, source: LocalizationCatalog.generate(catalog),
+      })), languageManifests: languageManifests.map(({ filename, path, source }) => ({ filename, path, source })),
+      textSources, language, active: opened.indexOf(project) } : project;
     download(`${JSON.stringify(data, null, 2)}\n`, 'application/json', `${fileName()}.json`);
     dirtyProjects.clear();
     dirtyCatalogs.clear();
+    dirtyStoryFiles.clear();
     metadata();
     notice('Proyecto guardado como JSON.');
   });
   $('export-xml').addEventListener('click', exportXml);
+  $('story-content').addEventListener('click', () => showStory());
+  $('edit-catalogs').addEventListener('click', editCatalogs);
+  $('export-folder').addEventListener('click', exportFolder);
   $('export-code').addEventListener('click', exportCode);
   $('play-dialogue').addEventListener('click', play);
   $('validation-button').addEventListener('click', showValidation);

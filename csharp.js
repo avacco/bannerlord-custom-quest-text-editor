@@ -16,6 +16,13 @@ const CSharpDialogue = (() => {
   ]);
   const flowCallbacks = new Map([['Condition', 'condition'], ['Consequence', 'consequence'], ['ClickableCondition', 'clickable']]);
   const flatParams = ['id', 'inputToken', 'outputToken', 'text', 'conditionDelegate', 'consequenceDelegate', 'priority', 'clickableConditionDelegate'];
+  // These IssueBase properties supply the direct quest offer in IssuesCampaignBehavior.
+  const issueOffer = new Map([
+    ['IssueBriefByIssueGiver', ['npc', 'issue_offer', 'issue_explanation_player_response']],
+    ['IssueAcceptByPlayer', ['player', 'issue_explanation_player_response', 'issue_quest_solution_brief']],
+    ['IssueQuestSolutionExplanationByIssueGiver', ['npc', 'issue_quest_solution_brief', 'issue_offer_player_response']],
+    ['IssueQuestSolutionAcceptByPlayer', ['player', 'issue_offer_player_response', 'issue_classic_quest_start']],
+  ]);
   const analysis = new WeakMap();
 
   function tokenAt(source, start) {
@@ -147,30 +154,41 @@ const CSharpDialogue = (() => {
     if (!range || depth > 8) return null;
     const [start, end] = range;
     if (start >= end) return null;
+    if (end - start === 3 && tokens[start].value === 'string' && tokens[start + 1].value === '.' && tokens[start + 2].value === 'Empty') {
+      return { id: '', fallback: '' };
+    }
     if (tokens[start].value === '(' && tokens[start].pair === end - 1) {
       return textReference(tokens, [start + 1, end - 1], definitionAt, depth + 1);
     }
-    if (tokens[start].value === 'new' && tokens[start + 1]?.value === 'TextObject' && tokens[start + 2]?.value === '('
-      && tokens[start + 2].pair > start + 2 && tokens[start + 2].pair < end) {
-      const close = tokens[start + 2].pair;
-      if (!textChain(tokens, close + 1, end)) return null;
-      const [raw] = ranges(tokens, start + 3, close);
-      const first = raw && tokens[raw[0] + 1]?.value === ':' ? [raw[0] + 2, raw[1]] : raw;
-      return textReference(tokens, first, definitionAt, depth + 1);
+    if (tokens[start].value === 'new') {
+      let type = start + 1;
+      if (tokens[type]?.value === 'global' && tokens[type + 1]?.value === ':' && tokens[type + 2]?.value === ':') type += 3;
+      while (type + 2 < end && tokens[type + 1].value === '.') type += 2;
+      const call = tokens[type + 1];
+      if (tokens[type]?.value === 'TextObject' && call?.value === '(' && call.pair > type + 1 && call.pair < end) {
+        if (!textChain(tokens, call.pair + 1, end)) return null;
+        const [raw] = ranges(tokens, type + 2, call.pair);
+        const first = raw && tokens[raw[0] + 1]?.value === ':' ? [raw[0] + 2, raw[1]] : raw;
+        return textReference(tokens, first, definitionAt, depth + 1);
+      }
     }
     try {
       const text = literal(tokens, range, 'El texto');
       const match = /^\{=([^}]+)\}/.exec(text);
-      return { id: match && match[1] !== '!' ? match[1] : '', fallback: match ? text.slice(match[0].length) : text };
+      return { id: match && match[1] !== '!' ? match[1] : '', fallback: match ? text.slice(match[0].length) : text,
+        localization: match?.[1] ?? '', textRange: { start: tokens[start].start, end: tokens[end - 1].end } };
     } catch { /* try a field, local variable, or method */ }
     let i = start;
     const names = [];
     while (i < end && /^[A-Za-z_]\w*$/.test(tokens[i].value)) {
       names.push(tokens[i++].value);
-      if (tokens[i]?.value !== '.') break;
+      if (i === end || tokens[i]?.value !== '.') break;
       i++;
     }
     if (!names.length) return null;
+    if (names.at(-1) === 'ToString' && tokens[i]?.value === '(' && tokens[i].pair === i + 1 && i + 2 === end && names.length > 1) {
+      return textReference(tokens, [start, i - 2], definitionAt, depth + 1);
+    }
     const member = names.join('.');
     if (i === end) {
       const definition = names.length === 1 ? definitionAt?.(tokens[start].value, start) : undefined;
@@ -190,6 +208,7 @@ const CSharpDialogue = (() => {
     const tokens = lex(source);
     const types = new Map();
     const entries = [];
+    let definitions;
     for (let i = 0; i < tokens.length; i++) {
       if (!['class', 'struct'].includes(tokens[i].value) || !/^[A-Za-z_]\w*$/.test(tokens[i + 1]?.value ?? '')) continue;
       let body = i + 2;
@@ -202,6 +221,7 @@ const CSharpDialogue = (() => {
       const owner = types.get(tokens[i].enclosing);
       if (!owner || !['TextObject', 'string'].includes(tokens[i].value) || !/^[A-Za-z_]\w*$/.test(tokens[i + 1].value)) continue;
       const name = tokens[i + 1].value;
+      const isOverride = tokens[i - 1]?.value === 'override';
       let cursor = i + 2;
       let arity = null;
       if (tokens[cursor].value === '(' && tokens[cursor].pair > cursor) {
@@ -222,15 +242,18 @@ const CSharpDialogue = (() => {
             if (tokens[j].value === 'return') returns.push(j);
           }
           if (returns.length === 1 && tokens[returns[0]].enclosing === getter) {
-            reference = textReference(tokens, [returns[0] + 1, expressionEnd(tokens, returns[0] + 1)]);
+          reference = textReference(tokens, [returns[0] + 1, expressionEnd(tokens, returns[0] + 1)], symbols().definitionAt);
           }
         }
         // Each member is examined once, including properties with a block getter.
         i = end;
       }
-      if (reference) entries.push({ owner, name, arity, reference });
+      if (reference) entries.push({ owner, name, arity, reference, isOverride });
     }
     return entries;
+    function symbols() {
+      return definitions ??= sourceSymbols(tokens);
+    }
   }
 
   function textLiteral(tokens, range, allowTextObject = false, extended = false) {
@@ -456,10 +479,100 @@ const CSharpDialogue = (() => {
       for (const char of expression) hash = ((hash << 5) - hash + char.charCodeAt(0)) >>> 0;
       return '$' + label + '_' + hash.toString(36) + '$';
     }
-    return { resolve, symbol, definitionAt };
+    return { resolve, symbol, definitionAt, callSites, visible };
   }
 
-  function parse(source, name, extended = false) {
+  function expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn) {
+    const candidates = slots.filter(slot => {
+      if (slot.kind !== 'flat' || slot.lines[0].repeat) return false;
+      const { local } = slot;
+      return local && local.body + 1 === local.receiver && tokens[local.body].pair === local.end + 2;
+    });
+
+    return slots.flatMap(slot => {
+      if (!candidates.includes(slot)) return [slot];
+      const { method, owner, register } = slot.local;
+      if (candidates.some(other => other !== slot && other.local.method.name === method.name && other.local.owner === owner)) return [slot];
+      const calls = (symbols.callSites.get(method.name) ?? []).filter(call => tokens[call - 1]?.value !== '.'
+        && symbols.visible(call, owner) && !symbols.visible(call, method.body));
+      if (!calls.length) return [slot];
+
+      try {
+        const parameters = new Map();
+        for (const [start, end] of ranges(tokens, method.open + 1, tokens[method.open].pair)) {
+          let equals = start;
+          while (equals < end && tokens[equals].value !== '=') equals++;
+          const name = tokens[equals - 1]?.value;
+          const type = tokens.slice(start, equals - 1).map(token => token.value).join('');
+          if (!/^\w+$/.test(name ?? '') || !/^\w+(?:\.\w+)*$/.test(type)) throw new Error('Firma auxiliar no reconocida.');
+          parameters.set(name, equals < end ? [equals + 1, end] : undefined);
+        }
+        const forwarded = args(tokens, register + 1, flatParams);
+        const parameterName = range => range && range[1] - range[0] === 1 && parameters.has(tokens[range[0]].value)
+          ? tokens[range[0]].value : undefined;
+        const textParameter = parameterName(forwarded.get('text'));
+        const destinationParameter = parameterName(forwarded.get('outputToken'));
+        const usedElsewhere = (name, except) => [...forwarded].some(([key, range]) => key !== except
+          && tokens.slice(...range).some(token => token.value === name));
+        if (!textParameter || usedElsewhere(textParameter, 'text')) return [slot];
+        const canRedirect = destinationParameter && !usedElsewhere(destinationParameter, 'outputToken');
+
+        return calls.map(call => {
+          const supplied = args(tokens, call + 1, [...parameters.keys()]);
+          const argument = name => supplied.get(name) ?? parameters.get(name);
+          const code = key => {
+            const range = forwarded.get(key);
+            const name = parameterName(range);
+            return readCode(source, tokens, name ? argument(name) : range);
+          };
+          const identifier = key => {
+            const [start, end] = forwarded.get(key);
+            let value = '';
+            for (let i = start; i < end; i += 2) {
+              if (i + 1 < end && tokens[i + 1].value !== '+') throw new Error('Ruta auxiliar calculada.');
+              const name = parameterName([i, i + 1]);
+              value += literal(tokens, name ? argument(name) : [i, i + 1], 'La ruta auxiliar');
+            }
+            return value;
+          };
+          const text = sourceText(source, tokens, supplied.get(textParameter), false, true, symbols);
+          const end = tokens[call + 1].pair;
+          const destination = canRedirect && supplied.get(destinationParameter);
+          const line = {
+            speaker: slot.lines[0].speaker, key: identifier('id'), from: identifier('inputToken'), to: identifier('outputToken'),
+            ...text, condition: code('conditionDelegate'), consequence: code('consequenceDelegate'),
+            clickable: code('clickableConditionDelegate'), persuasion: '', priority: slot.lines[0].priority,
+          };
+          const destinationRange = destination ? { start: tokens[destination[0]].start, end: tokens[destination[1] - 1].end } : null;
+          return { kind: 'forwarded', template: true, origin: method.name, lines: [line], destinationRange,
+            start: tokens[call].start, end: tokens[end].end, lineNumber: lineAt(call) };
+        });
+      } catch (error) {
+        warn(slot.lineNumber, method.name, error.message);
+        return [slot];
+      }
+    });
+  }
+
+  function issueRegistrations(source, tokens, symbols, lineAt) {
+    const slots = [];
+    for (let i = 2; i + 2 < tokens.length; i++) {
+      const origin = tokens[i].value;
+      const definition = issueOffer.get(origin);
+      if (!definition || tokens[i - 2].value !== 'override' || tokens[i - 1].value !== 'TextObject'
+        || tokens[i + 1].value !== '=>') continue;
+      const end = expressionEnd(tokens, i + 2);
+      if (end === i + 2 || tokens[end]?.value !== ';' || tokens[i + 2].value === 'null') continue;
+      const [speaker, from, to] = definition;
+      const line = { speaker, from, to, key: origin, ...sourceText(source, tokens, [i + 2, end], true, true, symbols),
+        condition: '', consequence: '', clickable: '', persuasion: '', priority: '100' };
+      slots.push({ kind: 'issue-text', template: true, origin, lines: [line], start: tokens[i].start, lineNumber: lineAt(i) });
+    }
+    return slots;
+  }
+
+  function parse(source, name, version = 1) {
+    const extended = version >= 2;
     const tokens = lex(source);
     const warnings = [];
     const slots = [];
@@ -552,7 +665,11 @@ const CSharpDialogue = (() => {
             || !['{', '}', ';', ')', 'else'].includes(tokens[receiverStart - 1]?.value) && receiverStart !== 0) {
             throw new Error('El receptor del registro no es un identificador o una propiedad.');
           }
-          slot = { kind: 'flat', receiver, start: tokens[receiverStart].start, end: tokens[end].end,
+          const scope = version >= 3 && methodAt(tokens, receiverStart);
+          const parent = scope && methodAt(tokens, scope.open - 1);
+          const local = parent && scope.type === 'void' ? { method: scope, body: scope.body, owner: tokens[scope.open - 1].enclosing,
+            receiver: receiverStart, register: i, end } : null;
+          slot = { kind: 'flat', receiver, start: tokens[receiverStart].start, end: tokens[end].end, local,
             ...flatLine(source, tokens, i, priorityFor, extended, symbols) };
         }
         slots.push({ ...slot, lineNumber, statementEnd: tokens[end + 1].end });
@@ -569,7 +686,11 @@ const CSharpDialogue = (() => {
       if (alias > 0 && factories.has(tokens[alias + 2].value)) continue;
       warn(ref.lineNumber, 'AddDialogFlow', 'No se pudo localizar la construcción del flujo.');
     }
-    return { slots, warnings };
+    if (version < 3) return { slots, warnings };
+    const expanded = expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn);
+    expanded.push(...issueRegistrations(source, tokens, symbols, lineAt));
+    expanded.sort((a, b) => a.start - b.start);
+    return { slots: expanded, warnings };
   }
 
   function build(source, filename, parsed) {
@@ -635,17 +756,17 @@ const CSharpDialogue = (() => {
   }
 
   function importFile(source, filename) {
-    const parsed = parse(source, filename, true);
+    const parsed = parse(source, filename, 3);
     if (!parsed.slots.length) throw new Error(parsed.warnings[0] || 'No se encontraron registros de diálogos de Bannerlord.');
     const project = build(source, filename, parsed);
-    project.csharp.parser = 2;
+    project.csharp.parser = 3;
     if (project.states.length > 250 || project.lines.length > 1000) throw new Error('El archivo supera el tamaño de grafo admitido.');
     analysis.set(project.csharp, parsed);
     return project;
   }
 
   function registrations(document) {
-    if (!analysis.has(document)) analysis.set(document, parse(document.source, document.filename, document.parser === 2));
+    if (!analysis.has(document)) analysis.set(document, parse(document.source, document.filename, document.parser));
     return analysis.get(document);
   }
 
@@ -672,7 +793,7 @@ const CSharpDialogue = (() => {
     return true;
   }
 
-  function exportFile(project, quote) {
+  function fileEdits(project, quote) {
     const { source, filename } = project.csharp;
     const parsed = registrations(project.csharp);
     if (!parsed.slots.length || project.lines.some(line => !parsed.slots[line.slot])) {
@@ -743,17 +864,36 @@ const CSharpDialogue = (() => {
       return calls[0] ?? '';
     }
 
-    let cursor = 0;
-    let output = '';
+    const edits = [];
     function replace(start, end, value) {
-      output += source.slice(cursor, start) + value;
-      cursor = end;
+      edits.push({ start, end, value });
     }
     for (const [index, slot] of parsed.slots.entries()) {
       const offset = Math.max(source.lastIndexOf('\r', slot.start - 1), source.lastIndexOf('\n', slot.start - 1)) + 1;
       const indent = source.slice(offset, slot.start).match(/^\s*/)[0] + '    ';
       const lines = project.lines.filter(line => line.slot === index);
       const originalLines = bySlot.get(index) ?? [];
+      if (slot.kind === 'forwarded' || slot.kind === 'issue-text') {
+        const [line] = lines;
+        const [raw] = slot.lines;
+        const properties = ['key', 'speaker', 'condition', 'consequence', 'priority', 'clickable', 'persuasion'];
+        if (lines.length !== 1 || tokens.get(line.source) !== raw.from
+          || properties.some(key => (line[key] ?? '') !== (raw[key] ?? ''))) {
+          throw new Error('«' + slot.origin + '» debe conservar su registro original.');
+        }
+        const edits = [];
+        const destination = tokens.get(line.destination);
+        if (destination !== raw.to) {
+          if (!slot.destinationRange || destination === undefined) throw new Error('La llamada a «' + slot.origin + '» necesita un destino compatible.');
+          edits.push({ ...slot.destinationRange, value: quote(destination) });
+        }
+        if (line.text !== raw.text || line.localization !== raw.localization) {
+          if (!raw.textRange) throw new Error('El texto calculado se edita en su expresión C# de origen.');
+          edits.push({ ...raw.textRange, value: dialogueText(line) });
+        }
+        for (const edit of edits.sort((a, b) => a.start - b.start)) replace(edit.start, edit.end, edit.value);
+        continue;
+      }
       const actual = serialize(slot, lines, tokens, indent);
       const before = serialize(slot, originalLines, originalTokens, indent);
       if (actual === before) continue;
@@ -772,8 +912,24 @@ const CSharpDialogue = (() => {
         replace(slot.start, end, actual);
       }
     }
+    return edits;
+  }
+
+  function applyEdits(source, edits) {
+    let cursor = 0;
+    let output = '';
+    for (const { start, end, value } of edits.toSorted((a, b) => a.start - b.start)) {
+      if (start < cursor || end < start || end > source.length) throw new Error('Dos cambios afectan al mismo fragmento de C#.');
+      output += source.slice(cursor, start) + value;
+      cursor = end;
+    }
     return output + source.slice(cursor);
   }
 
-  return { importFile, exportFile, registrations, expressionIsBalanced, localizationIndex, localizationReferences };
+  function exportFile(project, quote, extraEdits = []) {
+    return applyEdits(project.csharp.source, [...fileEdits(project, quote), ...extraEdits]);
+  }
+
+  return { importFile, exportFile, fileEdits, applyEdits, registrations, expressionIsBalanced, localizationIndex, localizationReferences,
+    syntax: { lex, ranges, args, readCode, expressionEnd, textReference, methodAt, sourceSymbols } };
 })();

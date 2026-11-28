@@ -8,6 +8,8 @@ const LocalizationCatalog = (() => {
   const cache = new WeakMap();
   const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
   const forbidden = /[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u;
+  const keyPattern = /^[A-Za-z0-9_.-]{1,180}$/;
+  const declaration = '<?xml version="1.0" encoding="utf-8"?>\n';
 
   function unpack(value) {
     return value.replace(/\r\n|[\r\n\t]/g, ' ').replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);/g, (_, entity) => {
@@ -40,18 +42,28 @@ const LocalizationCatalog = (() => {
     return rows;
   }
 
-  function parse(catalog) {
-    if (!catalog || typeof catalog.filename !== 'string' || typeof catalog.source !== 'string'
-      || catalog.source.length > sourceLimit || /<!DOCTYPE/i.test(catalog.source)) throw new Error('El catálogo XML no es válido.');
-    const doc = new DOMParser().parseFromString(catalog.source, 'application/xml');
-    if (doc.querySelector('parsererror')) throw new Error('«' + catalog.filename + '» contiene XML inválido.');
+  function readDocument(source, filename) {
+    if (typeof source !== 'string' || source.length > sourceLimit || /<!DOCTYPE/i.test(source)) throw new Error('El archivo XML no es válido.');
+    const doc = new DOMParser().parseFromString(source, 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error('«' + filename + '» contiene XML inválido.');
+    return doc;
+  }
+
+  function parse(catalog, source) {
+    if (!catalog || typeof catalog.filename !== 'string' || (catalog.path !== undefined && typeof catalog.path !== 'string')) {
+      throw new Error('El catálogo XML no es válido.');
+    }
+    const doc = readDocument(source, catalog.filename);
     const rows = [...doc.querySelectorAll('string[id][text], text[id][text]')];
-    if (!rows.length) throw new Error('«' + catalog.filename + '» no contiene entradas de texto reconocibles.');
+    const root = doc.documentElement;
+    const container = ['strings', 'texts'].includes(root.tagName) ? root
+      : (root.tagName === 'base' ? [...root.children].find(node => node.tagName === 'strings') : undefined);
+    if (!rows.length && !container) throw new Error('«' + catalog.filename + '» no contiene entradas de texto reconocibles.');
     const language = doc.querySelector('tags > tag[language]')?.getAttribute('language')?.trim() ?? '';
-    const spans = locate(catalog.source);
+    const spans = locate(source);
     const matched = rows.length === spans.length && rows.every((node, index) =>
       node.tagName === spans[index].name && node.getAttribute('id') === spans[index].id && node.getAttribute('text') === spans[index].span.value);
-    let size = catalog.source.length;
+    let size = source.length;
     const entries = rows.map((node, index) => {
       const id = node.getAttribute('id');
       const original = node.getAttribute('text');
@@ -73,26 +85,89 @@ const LocalizationCatalog = (() => {
         },
       };
     });
-    return { language, entries };
+    const entryTag = container && ([...container.children].find(node => ['string', 'text'].includes(node.tagName))?.tagName
+      ?? (container.tagName === 'texts' ? 'text' : 'string'));
+    return { source, language, entries, container: container?.tagName, entryTag };
   }
 
   function read(catalog) {
-    if (!cache.has(catalog)) cache.set(catalog, parse(catalog));
+    if (!cache.has(catalog)) cache.set(catalog, parse(catalog, catalog?.source));
     return cache.get(catalog);
   }
 
   function generate(catalog) {
+    const { source, entries } = read(catalog);
     let cursor = 0;
     const parts = [];
-    for (const entry of read(catalog).entries) {
+    for (const entry of entries) {
       if (entry.text === entry.original) continue;
       const { start, end, quote } = entry.span;
-      parts.push(catalog.source.slice(cursor, start), pack(entry.text, quote));
+      parts.push(source.slice(cursor, start), pack(entry.text, quote));
       cursor = end;
     }
-    parts.push(catalog.source.slice(cursor));
+    parts.push(source.slice(cursor));
     return parts.join('');
   }
 
-  return { read, generate };
+  function appendChild(source, name, child) {
+    const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w:.-]+)(?:[^<>"']|"[^"]*"|'[^']*')*>/gu;
+    const matches = [...source.matchAll(tags)].filter(tag => tag[2] === name);
+    const [open, close] = matches;
+    if (!open || open[1] || matches.length > 2) throw new Error('No se pudo ubicar el contenedor de las entradas XML.');
+    const newline = source.includes('\r\n') ? '\r\n' : '\n';
+    const lineStart = index => Math.max(source.lastIndexOf('\n', index - 1), source.lastIndexOf('\r', index - 1)) + 1;
+    const openingIndent = /^[\t ]*/.exec(source.slice(lineStart(open.index), open.index))[0];
+    if (!close && /\/\s*>$/.test(open[0])) {
+      const expanded = open[0].replace(/[\t ]*\/\s*>$/, '>');
+      return source.slice(0, open.index) + expanded + newline + openingIndent + '  ' + child + newline
+        + openingIndent + '</' + name + '>' + source.slice(open.index + open[0].length);
+    }
+    if (!close?.[1]) throw new Error('No se pudo ubicar el cierre de las entradas XML.');
+    const start = lineStart(close.index);
+    const closingIndent = source.slice(start, close.index);
+    if (!/^[\t ]*$/.test(closingIndent)) return source.slice(0, close.index) + child + source.slice(close.index);
+    const inner = source.slice(open.index + open[0].length, start);
+    const indents = [...inner.matchAll(/^[\t ]+(?=<[^/!?])/gm)];
+    const indent = indents[0]?.[0] ?? closingIndent + '  ';
+    return source.slice(0, start) + indent + child + newline + source.slice(start);
+  }
+
+  function addEntry(catalog, id, text) {
+    const { container, entryTag, entries } = read(catalog);
+    if (!container) throw new Error('Este XML no tiene un contenedor de cadenas compatible.');
+    if (!keyPattern.test(id)) throw new Error('Usa una clave de hasta 180 letras, números, puntos, guiones o guiones bajos.');
+    if (entries.some(entry => entry.id === id)) throw new Error('La clave ya existe en el catálogo.');
+    if (forbidden.test(text)) throw new Error('El texto contiene un carácter que XML no admite.');
+    const row = `<${entryTag} id="${id}" text="${pack(text, '"')}" />`;
+    cache.set(catalog, parse(catalog, appendChild(generate(catalog), container, row)));
+  }
+
+  function create(filename, path, language) {
+    if (!language || forbidden.test(language)) throw new Error('Indica el nombre del idioma tal como aparece en Bannerlord.');
+    const source = declaration + `<base type="string">\n  <tags>\n    <tag language="${pack(language, '"')}" />\n  </tags>\n  <strings>\n  </strings>\n</base>\n`;
+    return { filename, path, source };
+  }
+
+  function readManifest(file) {
+    if (!file || typeof file.filename !== 'string' || (file.path !== undefined && typeof file.path !== 'string')) {
+      throw new Error('El registro de idioma no es válido.');
+    }
+    const root = readDocument(file.source, file.filename).documentElement;
+    const language = root.tagName === 'LanguageData' && root.getAttribute('id')?.trim();
+    if (!language) throw new Error('«' + file.filename + '» no declara un idioma válido.');
+    return { language, paths: [...root.children].filter(node => node.tagName === 'LanguageFile').map(node => node.getAttribute('xml_path')) };
+  }
+
+  function manifest(path, language, xmlPath, previous) {
+    const filename = 'language_data.xml';
+    const base = previous?.source ?? declaration + `<LanguageData id="${pack(language, '"')}">\n</LanguageData>\n`;
+    const current = readManifest({ filename, source: base });
+    if (current.language !== language) throw new Error('El archivo «' + path + '» ya pertenece al idioma «' + current.language + '».');
+    if (previous && (!xmlPath || current.paths.some(path => path?.replaceAll('\\', '/') === xmlPath))) return previous;
+    const source = xmlPath ? appendChild(base, 'LanguageData', `<LanguageFile xml_path="${pack(xmlPath, '"')}" />`) : base;
+    readManifest({ filename, source });
+    return { filename, path, source, original: previous?.original ?? previous?.source };
+  }
+
+  return { read, generate, addEntry, create, readManifest, manifest, keyPattern };
 })();
