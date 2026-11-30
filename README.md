@@ -11,6 +11,8 @@ Editor visual de conversaciones para mods de **Mount & Blade II: Bannerlord**. P
 
 **Probar diálogo** parte del estado seleccionado. La vista previa permite activar condiciones manualmente y muestra como marcadores los valores que se resuelven durante la partida.
 
+**Condiciones del texto** permite alternar las ramas de `TextObject` y de expresiones condicionales de C# que el editor puede resolver. Las casillas empiezan desmarcadas y el cambio solo afecta la vista previa. En el inspector y en **Contenido del mod** puedes seguir editando el texto con sus marcas originales.
+
 Para eliminar un estado, deja sus entradas sin destino o redirígelas, y elimina las líneas que salen del estado. El botón **Eliminar estado** indica qué falta al pasar el puntero o enfocarlo con el teclado. **Añadir línea** funciona también con funciones auxiliares sencillas como `Npc` y `Reply`. Cuando el editor no identifica un punto de inserción seguro en C#, el botón indica el motivo.
 
 ## Trabajar con archivos de un mod
@@ -47,12 +49,14 @@ También puedes trabajar con archivos sueltos.
 
 El vínculo usa la clave de localización de Bannerlord y conserva el texto de C# como respaldo. Si el código ya tiene una clave fija que el editor puede leer, puedes añadir su entrada XML. El editor necesita localizar un literal o una clave estática para ofrecer el vínculo.
 
+En **Catálogos XML**, busca una clave y pulsa **Eliminar entrada** para quitarla del catálogo seleccionado. **XML completo** permite editar el archivo directamente. Pulsa **Aplicar XML** para validar e incorporar el borrador. Puedes cambiar de pestaña o cerrar el panel y volver al borrador durante la sesión.
+
 **Exportar mod (.zip)** incluye los catálogos nuevos y los registros de idioma junto con los C# editados. **Guardar JSON** conserva esos archivos en el proyecto. Si abres archivos sueltos, **Exportar XML** permite descargar cada catálogo y `language_data.xml` por separado. Coloca cada archivo en la ruta indicada.
 
 ## Exportar
 
 - **Exportar C#** descarga una copia del archivo activo. En un proyecto creado desde cero, genera un método `AddDialogs` para integrar en un mod de Bannerlord. Configura los tokens de entrada y salida según la conversación a la que quieras conectarlo.
-- **Exportar XML** descarga una copia del catálogo elegido. Conserva las claves y la estructura del archivo, y aplica los cambios en sus atributos de texto.
+- **Exportar XML** descarga una copia del catálogo elegido con las ediciones de entradas y los cambios aplicados en **XML completo**.
 
 La importación de C# es estática. Reconoce registros directos, flujos `DialogFlow`, las propiedades de texto de la oferta directa de `IssueBase` y llamadas a funciones locales sencillas que delegan el registro. En estas funciones puedes editar el texto literal y cambiar el destino cuando la función lo recibe como argumento directo. También busca las fuentes auxiliares de localización. Los diálogos que dependan de cálculos en tiempo de ejecución pueden aparecer como plantillas, referencias o avisos. Revisa la exportación en el proyecto del mod antes de compilarlo. Los cambios de C# se aplican al juego al recompilar el mod con sus fuentes.
 

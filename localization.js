@@ -26,18 +26,30 @@ const LocalizationCatalog = (() => {
 
   function locate(source) {
     const rows = [];
-    const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<([\w:.-]+)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gu;
+    const stack = [];
+    const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w:.-]+)((?:[^<>"']|"[^"]*"|'[^']*')*)>/gu;
     for (const tag of source.matchAll(tags)) {
-      const name = tag[1];
-      if (!name || !['string', 'text'].includes(name.split(':').at(-1))) continue;
-      const attrs = new Map();
-      for (const attr of tag[2].matchAll(/([^\s=]+)\s*=\s*(["'])([\s\S]*?)\2/g)) {
-        const end = tag.index + 1 + name.length + attr.index + attr[0].length - 1;
-        attrs.set(attr[1], { start: end - attr[3].length, end, quote: attr[2], value: unpack(attr[3]) });
+      const [, closing, name, attributes] = tag;
+      if (!name) continue;
+      const elementEnd = tag.index + tag[0].length;
+      if (closing) {
+        const row = stack.pop();
+        if (row) row.elementRange.end = elementEnd;
+        continue;
       }
-      if (attrs.has('id') && attrs.has('text')) {
-        rows.push({ name, id: attrs.get('id').value, span: attrs.get('text') });
+      let row;
+      if (['string', 'text'].includes(name.split(':').at(-1))) {
+        const attrs = new Map();
+        for (const attr of attributes.matchAll(/([^\s=]+)\s*=\s*(["'])([\s\S]*?)\2/g)) {
+          const end = tag.index + 1 + name.length + attr.index + attr[0].length - 1;
+          attrs.set(attr[1], { start: end - attr[3].length, end, quote: attr[2], value: unpack(attr[3]) });
+        }
+        if (attrs.has('id') && attrs.has('text')) {
+          row = { name, id: attrs.get('id').value, span: attrs.get('text'), elementRange: { start: tag.index, end: elementEnd } };
+          rows.push(row);
+        }
       }
+      if (!attributes.endsWith('/')) stack.push(row);
     }
     return rows;
   }
@@ -49,7 +61,7 @@ const LocalizationCatalog = (() => {
     return doc;
   }
 
-  function parse(catalog, source) {
+  function parse(catalog, source, allowEmpty = false) {
     if (!catalog || typeof catalog.filename !== 'string' || (catalog.path !== undefined && typeof catalog.path !== 'string')) {
       throw new Error('El catálogo XML no es válido.');
     }
@@ -58,7 +70,7 @@ const LocalizationCatalog = (() => {
     const root = doc.documentElement;
     const container = ['strings', 'texts'].includes(root.tagName) ? root
       : (root.tagName === 'base' ? [...root.children].find(node => node.tagName === 'strings') : undefined);
-    if (!rows.length && !container) throw new Error('«' + catalog.filename + '» no contiene entradas de texto reconocibles.');
+    if (!rows.length && !container && !allowEmpty) throw new Error('«' + catalog.filename + '» no contiene entradas de texto reconocibles.');
     const language = doc.querySelector('tags > tag[language]')?.getAttribute('language')?.trim() ?? '';
     const spans = locate(source);
     const matched = rows.length === spans.length && rows.every((node, index) =>
@@ -71,7 +83,7 @@ const LocalizationCatalog = (() => {
       let text = original;
       let length = span ? span.end - span.start : 0;
       return {
-        id, original, span, catalog, language, filename: catalog.filename,
+        id, original, span, elementRange: matched ? spans[index].elementRange : null, catalog, language, filename: catalog.filename,
         get text() { return text; },
         update(value) {
           if (!span) throw new Error('No se pudo ubicar el atributo de texto en el XML original.');
@@ -87,11 +99,11 @@ const LocalizationCatalog = (() => {
     });
     const entryTag = container && ([...container.children].find(node => ['string', 'text'].includes(node.tagName))?.tagName
       ?? (container.tagName === 'texts' ? 'text' : 'string'));
-    return { source, language, entries, container: container?.tagName, entryTag };
+    return { source, language, entries, container: container?.tagName, entryTag, root: root.tagName };
   }
 
-  function read(catalog) {
-    if (!cache.has(catalog)) cache.set(catalog, parse(catalog, catalog?.source));
+  function read(catalog, allowEmpty = false) {
+    if (!cache.has(catalog)) cache.set(catalog, parse(catalog, catalog?.source, allowEmpty));
     return cache.get(catalog);
   }
 
@@ -142,6 +154,30 @@ const LocalizationCatalog = (() => {
     cache.set(catalog, parse(catalog, appendChild(generate(catalog), container, row)));
   }
 
+  function replaceSource(catalog, source) {
+    const result = parse(catalog, source, true);
+    if (!result.entries.length && !result.container && result.root !== read(catalog).root) {
+      throw new Error('El XML debe conservar un contenedor de localización o la raíz del catálogo original.');
+    }
+    cache.set(catalog, result);
+  }
+
+  function removeEntry(entry) {
+    const { catalog } = entry;
+    const index = read(catalog).entries.indexOf(entry);
+    const source = generate(catalog);
+    const range = parse(catalog, source, true).entries[index]?.elementRange;
+    if (!range) throw new Error('No se pudo ubicar la entrada en el XML. Puedes quitarla desde XML completo.');
+    let { start, end } = range;
+    const line = Math.max(source.lastIndexOf('\n', start - 1), source.lastIndexOf('\r', start - 1)) + 1;
+    const trailing = /^[\t ]*(?:\r\n|\r|\n)/.exec(source.slice(end));
+    if (trailing && /^[\t ]*$/.test(source.slice(line, start))) {
+      start = line;
+      end += trailing[0].length;
+    }
+    replaceSource(catalog, source.slice(0, start) + source.slice(end));
+  }
+
   function create(filename, path, language) {
     if (!language || forbidden.test(language)) throw new Error('Indica el nombre del idioma tal como aparece en Bannerlord.');
     const source = declaration + `<base type="string">\n  <tags>\n    <tag language="${pack(language, '"')}" />\n  </tags>\n  <strings>\n  </strings>\n</base>\n`;
@@ -169,5 +205,5 @@ const LocalizationCatalog = (() => {
     return { filename, path, source, original: previous?.original ?? previous?.source };
   }
 
-  return { read, generate, addEntry, create, readManifest, manifest, keyPattern };
+  return { read, generate, addEntry, removeEntry, replaceSource, create, readManifest, manifest, keyPattern };
 })();

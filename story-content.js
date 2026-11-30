@@ -41,7 +41,7 @@ const StoryContent = (() => {
     function text(label, range) {
       if (!range || !code(range)) return null;
       const reference = textReference(tokens, range, symbols.definitionAt);
-      if (reference && !reference.id && !reference.fallback && !reference.member) return null;
+      if (reference && !reference.id && !reference.fallback && !reference.member && !reference.condition) return null;
       return { label, reference, expression: code(range), file, line: lineAt(range[0]), owner: ownerAt(range[0])?.qualified };
     }
 

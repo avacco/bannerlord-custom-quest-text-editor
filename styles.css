@@ -200,7 +200,7 @@ h1 { margin: 0; font-size: .98rem; font-weight: 650; }
 .field :is(:disabled, :read-only):is(input, textarea), .field select:disabled { color: var(--muted); }
 .inspector-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 14px; flex-wrap: wrap; }
 .inspector-actions button { padding: 6px 8px; }
-.section-bar, .inspector-actions { position: relative; }
+.section-bar, .inspector-actions, .modal-actions { position: relative; }
 .blocked-action { display: inline-flex; border-radius: 7px; cursor: help; }
 .blocked-action button { pointer-events: none; }
 .action-tooltip {
@@ -234,6 +234,9 @@ dialog::backdrop { background: #10120ec7; }
 .preview-conditions { border: 1px solid var(--edge); border-radius: 7px; padding: 9px 12px; font-size: .875rem; }
 .preview-conditions summary { cursor: pointer; }
 .condition-list { display: grid; gap: 5px; margin-top: 9px; }
+.conditional-preview { margin-top: 6px; }
+.conditional-preview > p { margin-bottom: 0; }
+.field textarea.raw-xml { min-height: 42vh; tab-size: 2; white-space: pre; }
 .preview-stage { margin: 15px 0; }
 .preview-line { display: grid; gap: 3px; padding: 10px 12px; margin: 7px 0; border-left: 2px solid var(--green); background: var(--surface); white-space: pre-wrap; }
 .preview-line.player { border-color: var(--amber); }

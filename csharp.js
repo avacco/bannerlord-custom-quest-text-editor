@@ -165,8 +165,8 @@ const CSharpDialogue = (() => {
       if (tokens[type]?.value === 'global' && tokens[type + 1]?.value === ':' && tokens[type + 2]?.value === ':') type += 3;
       while (type + 2 < end && tokens[type + 1].value === '.') type += 2;
       const call = tokens[type + 1];
-      if (tokens[type]?.value === 'TextObject' && call?.value === '(' && call.pair > type + 1 && call.pair < end) {
-        if (!textChain(tokens, call.pair + 1, end)) return null;
+      if (tokens[type]?.value === 'TextObject' && call?.value === '(' && call.pair > type + 1 && call.pair < end
+        && textChain(tokens, call.pair + 1, end)) {
         const [raw] = ranges(tokens, type + 2, call.pair);
         const first = raw && tokens[raw[0] + 1]?.value === ':' ? [raw[0] + 2, raw[1]] : raw;
         return textReference(tokens, first, definitionAt, depth + 1);
@@ -178,6 +178,22 @@ const CSharpDialogue = (() => {
       return { id: match && match[1] !== '!' ? match[1] : '', fallback: match ? text.slice(match[0].length) : text,
         localization: match?.[1] ?? '', textRange: { start: tokens[start].start, end: tokens[end - 1].end } };
     } catch { /* try a field, local variable, or method */ }
+    let question;
+    let nested = 0;
+    for (let i = start; i < end; i++) {
+      if (tokens[i].pair > i) { i = tokens[i].pair; continue; }
+      if (tokens[i].value === '?' && !['.', '['].includes(tokens[i + 1]?.value)) {
+        if (question === undefined) question = i;
+        else nested++;
+      } else if (question !== undefined && tokens[i].value === ':' && tokens[i - 1]?.value !== ':' && tokens[i + 1]?.value !== ':') {
+        if (nested) { nested--; continue; }
+        if (question <= start || i === question + 1 || i + 1 === end) return null;
+        const whenTrue = textReference(tokens, [question + 1, i], definitionAt, depth + 1);
+        const whenFalse = textReference(tokens, [i + 1, end], definitionAt, depth + 1);
+        if (whenTrue || whenFalse) return { condition: tokens.slice(start, question).map(token => token.value).join(' '), whenTrue, whenFalse };
+        return null;
+      }
+    }
     let i = start;
     const names = [];
     while (i < end && /^[A-Za-z_]\w*$/.test(tokens[i].value)) {

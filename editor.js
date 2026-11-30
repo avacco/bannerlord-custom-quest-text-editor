@@ -31,6 +31,9 @@
   const dirtyProjects = new Set();
   const dirtyCatalogs = new Set();
   const dirtyStoryFiles = new Set();
+  const xmlDrafts = new Map();
+  const textConditions = new Set();
+  const textPreviews = new WeakMap();
   let selectedState;
   let selectedLine;
   let connecting = null;
@@ -95,7 +98,7 @@
     const count = project.lines.length;
     const exits = project.states.filter(state => state.external).length;
     const size = `${count} ${count === 1 ? 'línea' : 'líneas'} · ${exits} ${exits === 1 ? 'salida' : 'salidas'}`;
-    $('project-summary').textContent = `${modFolder ? modFolder.name + ' · ' : ''}${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}${dirtyProjects.has(project) || dirtyCatalogs.size || dirtyStoryFiles.size ? ' · Sin guardar' : ''}`;
+    $('project-summary').textContent = `${modFolder ? modFolder.name + ' · ' : ''}${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}${dirtyProjects.has(project) || dirtyCatalogs.size || dirtyStoryFiles.size || xmlDrafts.size ? ' · Sin guardar' : ''}`;
     const { errors, warnings } = DialogueProject.validate(project);
     const issues = errors.length + warnings.length;
     $('validation-button').textContent = issues ? `Validación · ${issues}` : 'Validación';
@@ -343,6 +346,7 @@
       if (property === 'title') inspector.querySelector('.inspector-heading').textContent = titleOf(target);
       if (property === 'text') inspector.querySelector('.inspector-lines .active span:last-child').textContent = captionOf(target);
       change();
+      options.onInput?.();
     });
     return field(label, input);
   }
@@ -386,21 +390,24 @@
     return matches;
   }
 
-  function textDescriptor(line) {
+  function textDescriptor(line, resolved = lineReference(line)) {
     if (!line.computedText || !project.csharp) return { id: line.localization === '!' ? '' : line.localization, fallback: line.text };
-    const resolved = lineReference(line);
     return resolved && StoryContent.currentText(resolved.file, resolved.reference);
   }
 
-  function lineReference(line) {
+  function lineVariants(line) {
+    if (!line.computedText || !project.csharp) return null;
     if (!savedReferences.has(project.csharp)) {
       savedReferences.set(project.csharp, CSharpDialogue.localizationReferences(project.csharp));
     }
-    return resolveReference(savedReferences.get(project.csharp).get(line.id), project.csharp);
+    return resolveVariants(savedReferences.get(project.csharp).get(line.id), project.csharp);
   }
 
-  function resolveReference(reference, file, owner = '') {
-    const visited = new Set();
+  function lineReference(line) {
+    return selectedVariant(lineVariants(line));
+  }
+
+  function resolveVariants(reference, file, owner = '', visited = new Set()) {
     while (reference?.member) {
       const name = reference.member;
       const key = name + ':' + (reference.arity ?? 'field');
@@ -412,7 +419,28 @@
       file = entry.file;
       reference = entry.reference;
     }
+    if (reference?.condition) {
+      return { condition: reference.condition,
+        whenTrue: resolveVariants(reference.whenTrue, file, owner, new Set(visited)),
+        whenFalse: resolveVariants(reference.whenFalse, file, owner, new Set(visited)) };
+    }
     return reference ? { reference, file } : null;
+  }
+
+  function selectedVariant(variant) {
+    while (variant?.condition) variant = textConditions.has(variant.condition) ? variant.whenTrue : variant.whenFalse;
+    return variant;
+  }
+
+  function variantConditions(variant, getText, names = new Set()) {
+    if (variant?.condition) {
+      names.add(variant.condition);
+      variantConditions(variant.whenTrue, getText, names);
+      variantConditions(variant.whenFalse, getText, names);
+    } else if (getText) {
+      for (const name of BannerlordText.conditions(getText(variant))) names.add(name);
+    }
+    return names;
   }
 
   function findTextMember(matches = [], file) {
@@ -433,7 +461,7 @@
       matches = nearest;
     }
     const first = matches[0];
-    if (matches.length === 1 || matches.every(({ reference }) => !reference.member
+    if (matches.length === 1 || matches.every(({ reference }) => !reference.member && !reference.condition
       && reference.id === first.reference.id && reference.fallback === first.reference.fallback)) return first;
     return null;
   }
@@ -464,16 +492,80 @@
     return entries.find(entry => entry.language === 'English') ?? entries[0];
   }
 
-  function displayText(line) {
-    const descriptor = textDescriptor(line);
+  function rawLineText(line, resolved = lineReference(line)) {
+    const descriptor = textDescriptor(line, resolved);
     const entry = displayEntry(xmlText(line, descriptor), descriptor);
     return entry?.text ?? (descriptor?.fallback || (descriptor?.id ? `{=${descriptor.id}}` : line.text));
+  }
+
+  function displayText(line) {
+    return BannerlordText.render(rawLineText(line), textConditions);
+  }
+
+  function refreshTextViews() {
+    renderGraph();
+    for (const choice of inspector.querySelectorAll('.inspector-lines [data-line-choice]')) {
+      const line = findLine(choice.dataset.lineChoice);
+      if (line) choice.lastElementChild.textContent = captionOf(line);
+    }
+    const shown = inspector.querySelector('[data-shown-text]');
+    const line = findLine(selectedLine);
+    if (shown && line) shown.value = displayText(line);
+    for (const preview of document.querySelectorAll('[data-conditional-preview]')) textPreviews.get(preview)?.();
+    for (const toggle of document.querySelectorAll('[data-text-condition]')) toggle.checked = textConditions.has(toggle.dataset.textCondition);
+  }
+
+  function textConditionControls(names, onChange, expanded = true) {
+    if (!names.size) return null;
+    const details = element('details', 'preview-conditions');
+    details.open = expanded;
+    const list = element('div', 'condition-list');
+    for (const name of names) {
+      const label = element('label', 'mono');
+      const toggle = element('input');
+      toggle.type = 'checkbox';
+      toggle.dataset.textCondition = name;
+      toggle.checked = textConditions.has(name);
+      toggle.addEventListener('change', () => {
+        if (toggle.checked) textConditions.add(name);
+        else textConditions.delete(name);
+        onChange?.(name);
+        if (modal.open && !inspector.contains(details)) renderInspector();
+        refreshTextViews();
+      });
+      label.append(toggle, document.createTextNode(` ${name}`));
+      list.append(label);
+    }
+    details.append(element('summary', '', 'Condiciones del texto'), list);
+    return details;
+  }
+
+  function conditionalPreview(getText) {
+    const preview = element('div', 'conditional-preview');
+    preview.dataset.conditionalPreview = '';
+    const result = element('p', 'preview-line');
+    let signature;
+    function update() {
+      const raw = getText();
+      const names = BannerlordText.conditions(raw);
+      const next = JSON.stringify([...names]);
+      preview.hidden = !names.size;
+      if (next !== signature) {
+        const controls = textConditionControls(names);
+        preview.replaceChildren(...(controls ? [controls, result] : []));
+        signature = next;
+      }
+      result.textContent = BannerlordText.render(raw, textConditions);
+    }
+    textPreviews.set(preview, update);
+    update();
+    return { preview, update };
   }
 
   function catalogField(entry, primary, updateView) {
     const input = element('textarea');
     input.value = entry.text;
-    input.readOnly = !entry.span;
+    input.readOnly = !entry.span || xmlDrafts.has(entry.catalog);
     input.spellcheck = true;
     const label = primary ? 'Texto XML' : `Texto XML · ${entry.language || 'Sin idioma'} · ${entry.id}`;
     const wrapper = field(label, input);
@@ -481,8 +573,11 @@
     wrapper.append(element('small', 'muted mono', [entry.id, entry.language, entry.catalog.path ?? entry.filename].filter(Boolean).join(' · ')));
     if (primary) wrapper.append(element('small', 'muted', 'El cambio se aplica a todas las líneas que usan esta entrada.'));
     if (!entry.span) wrapper.append(element('small', 'muted', 'El atributo de texto se muestra en modo de lectura.'));
+    if (xmlDrafts.has(entry.catalog)) wrapper.append(element('small', 'muted', 'Aplica o descarta el borrador de XML completo para editar esta entrada.'));
+    wrapper.append(conditionalPreview(() => entry.text).preview);
     input.addEventListener('input', () => {
       try {
+        if (xmlDrafts.has(entry.catalog)) throw new Error('Aplica o descarta el borrador de XML completo.');
         entry.update(input.value);
       } catch (error) {
         input.value = entry.text;
@@ -491,14 +586,7 @@
       }
       dirtyCatalogs.add(entry.catalog);
       metadata();
-      renderGraph();
-      for (const choice of inspector.querySelectorAll('.inspector-lines [data-line-choice]')) {
-        const line = findLine(choice.dataset.lineChoice);
-        if (line) choice.lastElementChild.textContent = captionOf(line);
-      }
-      const shown = inspector.querySelector('[data-shown-text]');
-      const line = findLine(selectedLine);
-      if (shown && line) shown.value = displayText(line);
+      refreshTextViews();
       updateView?.();
     });
     return wrapper;
@@ -573,17 +661,24 @@
     const displayed = displayEntry(xml, descriptor);
     const primary = displayed && (displayed.language === language || !displayed.language) ? displayed : null;
     const shown = displayText(line);
+    const variations = textConditionControls(variantConditions(lineVariants(line)), name => {
+      renderInspector();
+      [...inspector.querySelectorAll('[data-text-condition]')].find(toggle => toggle.dataset.textCondition === name)?.focus();
+    });
+    if (variations) container.append(variations);
+    const preview = primary ? null : conditionalPreview(() => rawLineText(line));
     if (primary) {
       container.append(catalogField(primary, true));
-    } else if ((line.computedText && descriptor) || (descriptor?.id && shown !== line.text)) {
+    } else if (preview.preview.hidden && ((line.computedText && descriptor) || (descriptor?.id && shown !== line.text))) {
       const visibleText = textField('Texto mostrado', { text: shown }, 'text', { multiline: true, readOnly: true });
       visibleText.querySelector('textarea').dataset.shownText = '';
       container.append(visibleText);
     }
     container.append(
       textField(line.computedText ? 'Referencia C#' : 'Texto', line, 'text', {
-        max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje',
+        max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje', onInput: preview?.update,
       }),
+      ...(preview ? [preview.preview] : []),
       selectField('Quién habla', line.speaker, [['player', 'Jugador'], ['npc', 'PNJ']].filter(([speaker]) =>
         !newLocal || slot.writers?.some(writer => writer.speaker === speaker)), value => {
         if (newLocal) {
@@ -786,6 +881,7 @@
   }
 
   async function exportFolder() {
+    if (showPendingXml()) return;
     const control = $('export-folder');
     const folder = modFolder;
     const replacements = new Map();
@@ -830,6 +926,7 @@
   }
 
   function exportXml() {
+    if (showPendingXml()) return;
     const files = [...catalogs, ...languageManifests];
     if (!files.length) return;
     const choices = element('select');
@@ -857,26 +954,72 @@
     openModal('Exportar XML', field('Archivo XML', choices), actions);
   }
 
-  function editCatalogs() {
+  function applyCatalogChange(catalog) {
+    dirtyCatalogs.add(catalog);
+    setCatalogs(catalogs);
+    metadata();
+    renderGraph();
+    renderInspector();
+  }
+
+  function showPendingXml() {
+    const catalog = xmlDrafts.keys().next().value;
+    if (!catalog) return false;
+    editCatalogs(catalog, 'source');
+    notice('Aplica o descarta el borrador de XML antes de guardar o exportar.');
+    return true;
+  }
+
+  function editCatalogs(selected = catalogs[0], initialView = 'entries', filter = '') {
+    if (!catalogs.length) return;
     const choices = element('select');
     for (const [index, catalog] of catalogs.entries()) {
       const option = element('option', '', [catalog.path ?? catalog.filename, LocalizationCatalog.read(catalog).language].filter(Boolean).join(' · '));
       option.value = String(index);
       choices.append(option);
     }
+    choices.value = String(Math.max(0, catalogs.indexOf(selected)));
+    const catalog = () => catalogs[Number(choices.value)];
+    let view = initialView;
     const query = element('input');
     query.type = 'search';
+    query.value = filter;
     const keys = element('select');
     const editor = element('div');
+    const panel = element('div');
+    const entries = element('div');
+    entries.append(field('Buscar clave', query), field('Clave', keys), editor);
     function showEntry() {
-      const entry = catalogEntries(catalogs[Number(choices.value)])[keys.value];
-      editor.replaceChildren(entry ? catalogField(entry, false) : element('p', 'muted', 'Ninguna clave coincide con la búsqueda.'));
+      const entry = catalogEntries(catalog())[keys.value];
+      if (!entry) {
+        editor.replaceChildren(element('p', 'muted', 'Ninguna clave coincide con la búsqueda.'));
+        return;
+      }
+      const unavailable = xmlDrafts.has(entry.catalog) ? 'Aplica o descarta el borrador de XML completo.'
+        : (!entry.elementRange ? 'Puedes quitar esta entrada desde XML completo.' : '');
+      const actions = element('div', 'modal-actions');
+      actions.append(actionButton('Eliminar entrada', () => {
+        const back = () => editCatalogs(entry.catalog, 'entries', query.value);
+        const row = element('div', 'modal-actions');
+        const remove = button('Confirmar eliminación', () => {
+          try {
+            LocalizationCatalog.removeEntry(entry);
+            applyCatalogChange(entry.catalog);
+            back();
+            notice(`Entrada «${entry.id}» eliminada.`);
+          } catch (error) { notice(error.message); }
+        }, 'danger');
+        row.append(button('Volver', back), remove);
+        const info = element('p', '', `Se quitará «${entry.id}» de «${entry.catalog.path ?? entry.filename}».`);
+        const inDialog = opened.some(item => item.lines.some(line => line.localization === entry.id));
+        openModal('Eliminar entrada', info, ...(inDialog ? [element('p', 'hint', 'Hay diálogos que todavía usan esta clave.')] : []), row);
+      }, 'danger', unavailable));
+      editor.replaceChildren(catalogField(entry, false), actions);
     }
     function filterKeys() {
       const pattern = query.value.trim().toLowerCase();
-      const entries = catalogEntries(catalogs[Number(choices.value)]);
       const options = document.createDocumentFragment();
-      for (const [index, entry] of entries.entries()) {
+      for (const [index, entry] of catalogEntries(catalog()).entries()) {
         if (pattern && !entry.id.toLowerCase().includes(pattern)) continue;
         const option = element('option', '', entry.id);
         option.value = String(index);
@@ -886,11 +1029,73 @@
       keys.disabled = !keys.options.length;
       showEntry();
     }
-    choices.addEventListener('change', filterKeys);
+
+    function sourceEditor() {
+      const file = catalog();
+      const source = LocalizationCatalog.generate(file);
+      const normalized = source.replace(/\r\n?/g, '\n');
+      const input = element('textarea', 'mono raw-xml');
+      input.value = xmlDrafts.get(file) ?? normalized;
+      input.maxLength = 3_000_000;
+      input.spellcheck = false;
+      const status = element('p', 'binding-error');
+      status.setAttribute('role', 'alert');
+      const actions = element('div', 'modal-actions');
+      const apply = button('Aplicar XML', () => {
+        try {
+          const text = source.includes('\r\n') ? input.value.replaceAll('\n', '\r\n') : input.value;
+          LocalizationCatalog.replaceSource(file, text);
+          xmlDrafts.delete(file);
+          applyCatalogChange(file);
+          editCatalogs(file, 'source', query.value);
+          notice('XML aplicado.');
+        } catch (error) { status.textContent = error.message; }
+      }, 'primary');
+      const discard = button('Descartar borrador', () => {
+        xmlDrafts.delete(file);
+        metadata();
+        renderInspector();
+        sourceEditor();
+      });
+      function updateDraft() {
+        const wasPending = xmlDrafts.has(file);
+        const pending = input.value !== normalized;
+        if (pending) xmlDrafts.set(file, input.value);
+        else xmlDrafts.delete(file);
+        apply.disabled = discard.disabled = !pending;
+        status.textContent = '';
+        if (wasPending !== pending) {
+          metadata();
+          renderInspector();
+        }
+      }
+      input.addEventListener('input', updateDraft);
+      updateDraft();
+      actions.append(discard, apply);
+      panel.replaceChildren(field('Código XML', input), status, actions);
+    }
+
+    const tabs = element('div', 'story-tabs');
+    const byEntry = button('Entradas', () => { view = 'entries'; renderView(); });
+    const bySource = button('XML completo', () => { view = 'source'; renderView(); });
+    tabs.append(byEntry, bySource);
+    function renderView() {
+      const raw = view === 'source';
+      byEntry.classList.toggle('primary', !raw);
+      bySource.classList.toggle('primary', raw);
+      byEntry.setAttribute('aria-pressed', String(!raw));
+      bySource.setAttribute('aria-pressed', String(raw));
+      if (raw) sourceEditor();
+      else {
+        panel.replaceChildren(entries);
+        filterKeys();
+      }
+    }
+    choices.addEventListener('change', renderView);
     query.addEventListener('input', filterKeys);
     keys.addEventListener('change', showEntry);
-    filterKeys();
-    openModal('Catálogos XML', field('Catálogo', choices), field('Buscar clave', query), field('Clave', keys), editor);
+    renderView();
+    openModal('Catálogos XML', field('Catálogo', choices), tabs, panel);
   }
 
   function referenceTarget(resolved, name, wrap) {
@@ -1101,6 +1306,7 @@
         const location = isNew && newCatalogLocation(path.value);
         const catalog = choose.value === 'new' ? LocalizationCatalog.create(location.filename, location.path, lang.value.trim())
           : (choose.value === 'import' ? { ...incoming, ...location } : chosenCatalog());
+        if (xmlDrafts.has(catalog)) throw new Error('Aplica o descarta el borrador de XML completo de este catálogo.');
         const languageId = LocalizationCatalog.read(catalog).language;
         const matches = (translations.get(id) ?? []).filter(entry => entry.language === languageId && entry !== existing);
         if (!existing && matches.length) {
@@ -1195,13 +1401,21 @@
 
   const storySections = { popups: 'Ventanas', quests: 'Misiones', persuasion: 'Persuasión' };
 
-  function storyText(field) {
-    const resolved = resolveReference(field.reference, field.file, field.owner);
+  const storyVariants = field => resolveVariants(field.reference, field.file, field.owner);
+
+  function storyText(field, resolved = selectedVariant(storyVariants(field))) {
     const reference = resolved && StoryContent.currentText(resolved.file, resolved.reference);
     const fallback = reference?.fallback;
     const entries = reference?.id ? translations.get(reference.id) ?? [] : [];
     const localized = displayEntry(entries, { fallback });
-    return { resolved, reference, fallback, entries, shown: localized?.text ?? fallback ?? field.expression ?? '' };
+    const raw = localized?.text ?? fallback ?? field.expression ?? '';
+    return { resolved, reference, fallback, entries, raw, shown: BannerlordText.render(raw, textConditions) };
+  }
+
+  function storyConditions(fields) {
+    const names = new Set();
+    for (const field of fields) variantConditions(storyVariants(field), item => storyText(field, item).raw, names);
+    return names;
   }
 
   function storyTitle(kind, item) {
@@ -1230,12 +1444,13 @@
     input.maxLength = 10000;
     input.readOnly = position === undefined;
     properties.append(field(input.readOnly ? 'Referencia C#' : 'Texto C#', input));
+    if (!primary) properties.append(conditionalPreview(() => storyText(item).raw).preview);
     if (!input.readOnly) {
       input.addEventListener('input', () => {
         StoryContent.updateText(file, resolved.reference, input.value);
         dirtyStoryFiles.add(file);
         metadata();
-        renderGraph();
+        refreshTextViews();
         updateView();
       });
       properties.append(button('Descargar C# de este texto', () => {
@@ -1298,13 +1513,21 @@
         panel.append(button('Previsualizar ventana', () => {
           const body = element('div', 'story-popup');
           const actions = element('div', 'modal-actions');
-          for (const field of item.fields) {
-            const text = storyText(field).shown;
-            if (field.label.startsWith('Botón')) actions.append(button(text, () => showStory(kind, item)));
-            else body.append(element(field.label === 'Título' ? 'h3' : 'p', '', text));
+          const back = () => showStory(kind, item);
+          function draw() {
+            const text = [];
+            const choices = [];
+            for (const field of item.fields) {
+              const rendered = storyText(field).shown;
+              if (field.label.startsWith('Botón')) choices.push(button(rendered, back));
+              else text.push(element(field.label === 'Título' ? 'h3' : 'p', '', rendered));
+            }
+            body.replaceChildren(...text);
+            actions.replaceChildren(...(choices.length ? choices : [button('Volver', back)]));
           }
-          if (!actions.children.length) actions.append(button('Volver', () => showStory(kind, item)));
-          openModal('Vista previa de ventana', body, actions);
+          const conditions = textConditionControls(storyConditions(item.fields), draw);
+          draw();
+          openModal('Vista previa de ventana', ...(conditions ? [conditions] : []), body, actions);
         }));
       }
       if (!item.fields.length) return;
@@ -1317,8 +1540,17 @@
       }
       const renderField = () => {
         const field = item.fields[Number(chooseField.value)];
-        card.replaceChildren(storyField(field, updateView, () => showStory(kind, item, chooseField.value)));
-        if (field.skill) card.prepend(element('p', 'hint', [field.skill, field.trait, field.strength].filter(Boolean).map(value => value.split('.').at(-1)).join(' · ')));
+        const inputs = element('div');
+        const label = chooseField.selectedOptions[0];
+        function drawField() {
+          const detail = storyText(field).reference?.id || field.reference?.member;
+          label.textContent = [field.label, detail].filter(Boolean).join(' · ');
+          inputs.replaceChildren(storyField(field, updateView, () => showStory(kind, item, chooseField.value)));
+          if (field.skill) inputs.prepend(element('p', 'hint', [field.skill, field.trait, field.strength].filter(Boolean).map(value => value.split('.').at(-1)).join(' · ')));
+        }
+        const conditions = textConditionControls(variantConditions(storyVariants(field)), () => { drawField(); updateView(); });
+        card.replaceChildren(...(conditions ? [conditions] : []), inputs);
+        drawField();
       };
       chooseField.value = activeField;
       chooseField.addEventListener('change', renderField);
@@ -1382,7 +1614,9 @@
       }));
       panel.append(outcomeField, options);
     }
-    openModal('Probar persuasión', element('p', 'hint', 'Elige el resultado de cada intento para simular el progreso.'), panel, button('Volver', onBack));
+    const conditions = textConditionControls(storyConditions(item.fields), draw, false);
+    openModal('Probar persuasión', element('p', 'hint', 'Elige el resultado de cada intento para simular el progreso.'),
+      ...(conditions ? [conditions] : []), panel, button('Volver', onBack));
     draw();
   }
 
@@ -1395,6 +1629,9 @@
     const conditions = element('details', 'preview-conditions');
     const list = element('div', 'condition-list');
     const preview = element('div', 'preview-stage');
+    const textNames = new Set();
+    for (const line of project.lines) variantConditions(lineVariants(line), variant => rawLineText(line, variant), textNames);
+    const textRules = textConditionControls(textNames, () => drawPreview(), false);
     for (const name of active) {
       const label = element('label', 'mono');
       const toggle = element('input');
@@ -1437,7 +1674,7 @@
         const persuasion = persuasionForLine(line);
         if (persuasion?.tasks.some(task => task.options.length)) {
           previewPersuasion(persuasion, () => {
-            openModal('Probar diálogo', conditions, preview, actions);
+            openModal('Probar diálogo', ...previewContents);
             drawPreview(true);
           });
           return;
@@ -1461,7 +1698,8 @@
 
     const actions = element('div', 'modal-actions');
     actions.append(button('Reiniciar', () => { current = previewStart; history.length = 0; drawPreview(true); }));
-    openModal('Probar diálogo', ...(active.size ? [conditions] : []), preview, actions);
+    const previewContents = [...(active.size ? [conditions] : []), ...(textRules ? [textRules] : []), preview, actions];
+    openModal('Probar diálogo', ...previewContents);
     drawPreview();
   }
 
@@ -1516,6 +1754,9 @@
     for (const catalog of dirtyCatalogs) {
       if (!files.includes(catalog)) dirtyCatalogs.delete(catalog);
     }
+    for (const catalog of xmlDrafts.keys()) {
+      if (!files.includes(catalog)) xmlDrafts.delete(catalog);
+    }
     $('export-xml').hidden = !catalogs.length && !languageManifests.length;
     $('edit-catalogs').hidden = !catalogs.length;
     translations = index;
@@ -1565,6 +1806,7 @@
     opened = files;
     modFolder = folder;
     languageManifests = manifests;
+    textConditions.clear();
     $('export-folder').hidden = !folder;
     $('export-code').classList.toggle('primary', !folder);
     setCatalogs(xml, preferred);
@@ -1574,7 +1816,7 @@
   }
 
   function replaceProject(action) {
-    if (dirtyProjects.size || dirtyCatalogs.size || dirtyStoryFiles.size) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
+    if (dirtyProjects.size || dirtyCatalogs.size || dirtyStoryFiles.size || xmlDrafts.size) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
     else action();
   }
 
@@ -1618,7 +1860,7 @@
           for (const message of CSharpDialogue.registrations(data.csharp).warnings) warnings.push(label + ' · ' + message);
         } catch (error) {
           const members = sourceEntries(fileSource);
-          const auxiliary = members.some(entry => entry.reference.id || entry.reference.fallback) || StoryContent.isRelevant(fileSource, members);
+          const auxiliary = members.some(entry => entry.reference.id || entry.reference.fallback || entry.reference.condition) || StoryContent.isRelevant(fileSource, members);
           if (auxiliary) helpers.push(fileSource);
           if (!/No se encontraron registros/.test(error.message) || (!auxiliary && !folder && files.length === 1)) throw error;
         }
@@ -1713,7 +1955,7 @@
     renderGraph();
   });
   window.addEventListener('beforeunload', event => {
-    if (!dirtyProjects.size && !dirtyCatalogs.size && !dirtyStoryFiles.size) return;
+    if (!dirtyProjects.size && !dirtyCatalogs.size && !dirtyStoryFiles.size && !xmlDrafts.size) return;
     event.preventDefault();
     event.returnValue = true;
   });
@@ -1764,7 +2006,7 @@
           const projects = data.projects.map(item => DialogueProject.importProject(JSON.stringify(item)));
           const helpers = data.textSources ?? [];
           const manifests = data.languageManifests ?? [];
-          data.catalogs.forEach(catalogEntries);
+          data.catalogs.forEach(catalog => LocalizationCatalog.read(catalog, true));
           manifests.forEach(LocalizationCatalog.readManifest);
           for (const file of helpers) {
             sourceEntries(file);
@@ -1798,7 +2040,7 @@
         });
       } else {
         const filesByName = new Map([...catalogs, ...xml].map(catalog => [catalogKey(catalog), catalog]));
-        const replacesEdits = [...dirtyCatalogs].some(catalog => filesByName.get(catalogKey(catalog)) !== catalog);
+        const replacesEdits = [...dirtyCatalogs, ...xmlDrafts.keys()].some(catalog => filesByName.get(catalogKey(catalog)) !== catalog);
         const apply = () => {
           const manifestKey = file => file.path ?? LocalizationCatalog.readManifest(file).language;
           languageManifests = [...new Map([...languageManifests, ...manifests].map(file => [manifestKey(file), file])).values()];
@@ -1824,6 +2066,7 @@
   $('project-file').addEventListener('change', importSelection);
   $('mod-folder').addEventListener('change', event => importSelection(event, true));
   $('save-project').addEventListener('click', () => {
+    if (showPendingXml()) return;
     const data = opened.length > 1 || catalogs.length || languageManifests.length || textSources.length
       ? { workspace: 1, projects: opened, catalogs: catalogs.map(catalog => ({
         filename: catalog.filename, path: catalog.path, source: LocalizationCatalog.generate(catalog),
