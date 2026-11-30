@@ -11,6 +11,8 @@ Editor visual de conversaciones para mods de **Mount & Blade II: Bannerlord**. P
 
 **Probar diálogo** parte del estado seleccionado. La vista previa permite activar condiciones manualmente y muestra como marcadores los valores que se resuelven durante la partida.
 
+Para eliminar un estado, deja sus entradas sin destino o redirígelas, y elimina las líneas que salen del estado. El botón **Eliminar estado** indica qué falta al pasar el puntero o enfocarlo con el teclado. **Añadir línea** funciona también con funciones auxiliares sencillas como `Npc` y `Reply`. Cuando el editor no identifica un punto de inserción seguro en C#, el botón indica el motivo.
+
 ## Trabajar con archivos de un mod
 
 1. Pulsa **Abrir carpeta** y selecciona la raíz del mod. Si tienes el proyecto con su código fuente, selecciona la carpeta que contiene el C# y las subcarpetas del módulo.

@@ -56,6 +56,23 @@
     return node;
   }
 
+  function actionButton(label, action, className, reason) {
+    const control = button(label, action, className);
+    if (!reason) return control;
+    const wrapper = element('span', 'blocked-action');
+    const tooltip = element('span', 'action-tooltip', reason);
+    tooltip.id = `action-tooltip-${++nextField}`;
+    tooltip.setAttribute('role', 'tooltip');
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute('role', 'group');
+    wrapper.setAttribute('aria-label', label);
+    wrapper.setAttribute('aria-describedby', tooltip.id);
+    control.disabled = true;
+    control.setAttribute('aria-describedby', tooltip.id);
+    wrapper.append(control, tooltip);
+    return wrapper;
+  }
+
   const findState = id => project.states.find(state => state.id === id);
   const findLine = id => project.lines.find(line => line.id === id);
   const linesFor = id => project.lines.filter(line => line.source === id);
@@ -152,12 +169,12 @@
         port.setAttribute('aria-label', `Conectar línea ${line.key}`);
         port.setAttribute('aria-pressed', String(connecting === line.id));
         const slot = registrations()[line.slot];
-        port.disabled = Boolean(slot?.template && !slot.destinationRange);
+        port.disabled = Boolean(slot?.template && !slot.destinationRange && !newForwardedLine(slot, line));
         port.title = port.disabled ? 'Destino calculado por el código C#' : 'Conectar a un estado';
         row.append(choice, port);
         card.append(row);
       }
-      if (!state.external && !linesFor(state.id).length) {
+      if (!state.external && !linesFor(state.id).length && !linePlacement(state).reason) {
         const add = button('+ Añadir línea', () => addLine(state), 'empty-line');
         identify(add, `add:${state.id}`);
         card.append(add);
@@ -339,7 +356,11 @@
     }
     control.value = value;
     control.disabled = disabled;
-    control.addEventListener('change', () => { update(control.value); change(); });
+    control.addEventListener('change', () => {
+      if (update(control.value) === false) { control.value = value; return; }
+      value = control.value;
+      change();
+    });
     return field(label, control);
   }
 
@@ -492,8 +513,9 @@
     const line = findLine(selectedLine);
     const section = element('div');
     const role = state.external ? 'Salida al juego' : (state.id === project.entry ? 'Inicio de la vista previa' : 'Estado del diálogo');
+    const slots = registrations();
     const templateState = project.lines.some(option => (option.source === state.id || option.destination === state.id)
-      && registrations()[option.slot]?.template);
+      && slots[option.slot]?.template && !newForwardedLine(slots[option.slot], option));
     section.append(element('p', 'inspector-caption', role), element('h2', 'inspector-heading', titleOf(state)),
       textField('Nombre', state, 'title', { max: 100, raw: true }),
       textField('Token de Bannerlord', state, 'token', { mono: true, readOnly: templateState }));
@@ -512,7 +534,7 @@
       section.append(element('p', 'hint', 'Bannerlord continúa desde este token. Usa close_window para cerrar la conversación.'));
     } else {
       const heading = element('div', 'section-bar');
-      heading.append(element('h3', '', 'Líneas'), button('+ Añadir línea', () => addLine(state)));
+      heading.append(element('h3', '', 'Líneas'), actionButton('+ Añadir línea', () => addLine(state), '', linePlacement(state).reason));
       const list = element('div', 'inspector-lines');
       for (const option of linesFor(state.id)) {
         const choice = button('', () => {
@@ -531,7 +553,7 @@
     if (!state.external && state.id !== project.entry) {
       actions.append(button('Marcar como inicio', () => { project.entry = state.id; change(); renderInspector(); }, 'quiet'));
     }
-    if (!templateState) actions.append(button('Eliminar estado', () => deleteState(state), 'quiet danger'));
+    actions.append(actionButton('Eliminar estado', () => deleteState(state), 'quiet danger', stateDeletionReason(state)));
     section.append(actions);
     const scroll = inspector.scrollTop;
     inspector.replaceChildren(section);
@@ -544,6 +566,8 @@
     const destination = findState(line.destination) ? line.destination : '';
     const slot = registrations()[line.slot];
     const template = Boolean(slot?.template);
+    const newLocal = newForwardedLine(slot, line);
+    const writer = newLocal ? slot.writers?.find(writer => writer.speaker === line.speaker) : null;
     const descriptor = textDescriptor(line);
     const xml = xmlText(line, descriptor);
     const displayed = displayEntry(xml, descriptor);
@@ -560,18 +584,30 @@
       textField(line.computedText ? 'Referencia C#' : 'Texto', line, 'text', {
         max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje',
       }),
-      selectField('Quién habla', line.speaker, [['player', 'Jugador'], ['npc', 'PNJ']], value => {
+      selectField('Quién habla', line.speaker, [['player', 'Jugador'], ['npc', 'PNJ']].filter(([speaker]) =>
+        !newLocal || slot.writers?.some(writer => writer.speaker === speaker)), value => {
+        if (newLocal) {
+          const next = slot.writers.find(writer => writer.speaker === value);
+          if (['condition', 'consequence', 'clickable'].some(key => line[key] && !next.callbacks[key])) {
+            notice(`Quita los delegados que ${next.name} no admite antes de cambiar quién habla.`);
+            return false;
+          }
+          line.priority = next.priority;
+        }
         line.speaker = value;
+        if (newLocal) { renderInspector(); inspector.querySelector('[data-speaker]')?.focus({ preventScroll: true }); return; }
         const type = inspector.querySelector('.inspector-lines .active .line-type');
         type.className = `line-type ${line.speaker}`;
         type.textContent = speakerOf(line);
-      }, template || line.repeat),
-      selectField('Destino', destination, [['', 'Selecciona un estado'], ...destinations], value => { line.destination = value; }, template && !slot.destinationRange),
+      }, (template && !newLocal) || line.repeat || (newLocal && slot.writers?.length < 2)),
+      selectField('Destino', destination, [['', 'Sin destino'], ...destinations], value => { line.destination = value; }, template && !slot.destinationRange && !newLocal),
     );
+    container.querySelector('select').dataset.speaker = '';
     if (!line.computedText || referenceTarget(lineReference(line), line.key)) {
       container.append(button('Vincular localización', () => bindLocalization(lineTarget(line))));
     }
-    if (slot?.kind === 'forwarded') container.append(element('p', 'hint', `Llamada a ${slot.origin} · línea ${slot.lineNumber}.`));
+    if (newLocal && writer) container.append(element('p', 'hint', `Se añadirá una llamada a ${writer.name} junto a la línea ${slot.lineNumber}.`));
+    else if (slot?.kind === 'forwarded') container.append(element('p', 'hint', `Llamada a ${slot.origin} · línea ${slot.lineNumber}.`));
     else if (slot?.kind === 'issue-text') container.append(element('p', 'hint', `Oferta de misión de Bannerlord · ${slot.origin}.`));
     else if (template) container.append(element('p', 'hint', 'Los tokens de esta plantilla se calculan al registrar el diálogo.'));
     if (line.repeat) container.append(element('p', 'hint', 'Bannerlord repite esta opción para cada elemento elegible.'));
@@ -586,24 +622,25 @@
     }
     const advanced = element('details');
     const readOnlyRegistration = slot?.kind === 'forwarded' || slot?.kind === 'issue-text';
-    const callbackOptions = { max: slot ? 4096 : 240, mono: true, multiline: Boolean(slot), readOnly: readOnlyRegistration };
+    const callbackOptions = property => ({ max: slot ? 4096 : 240, mono: true, multiline: Boolean(slot),
+      readOnly: readOnlyRegistration && !writer?.callbacks[property] });
     advanced.append(element('summary', '', 'Condiciones, acciones e identificadores'),
-      textField('Condición', line, 'condition', { ...callbackOptions, placeholder: 'Ej. CanAcceptRequest' }),
-      textField('Consecuencia', line, 'consequence', { ...callbackOptions, placeholder: 'Ej. AcceptRequest' }));
+      textField('Condición', line, 'condition', { ...callbackOptions('condition'), placeholder: 'Ej. CanAcceptRequest' }),
+      textField('Consecuencia', line, 'consequence', { ...callbackOptions('consequence'), placeholder: 'Ej. AcceptRequest' }));
     if (slot) {
-      advanced.append(textField('Condición de disponibilidad', line, 'clickable', callbackOptions));
+      advanced.append(textField('Condición de disponibilidad', line, 'clickable', callbackOptions('clickable')));
       if (slot.kind === 'flow') {
-        advanced.append(textField('Delegado del hablante', line, 'speakerCallback', callbackOptions),
-          textField('Delegado del oyente', line, 'listener', callbackOptions),
+        advanced.append(textField('Delegado del hablante', line, 'speakerCallback', callbackOptions('speakerCallback')),
+          textField('Delegado del oyente', line, 'listener', callbackOptions('listener')),
           element('p', 'hint', `${slot.origin || 'DialogFlow'} · línea ${slot.lineNumber} · prioridad ${line.priority} en la vista previa.`));
       } else {
-        if (!line.repeat) advanced.append(textField('Delegado de persuasión', line, 'persuasion', callbackOptions));
+        if (!line.repeat) advanced.append(textField('Delegado de persuasión', line, 'persuasion', callbackOptions('persuasion')));
       }
     } else {
       advanced.append(element('p', 'hint', 'Indica métodos C# disponibles en la clase que recibirá el código.'));
     }
     if (slot?.kind !== 'flow') {
-      advanced.append(textField('ID de línea', line, 'key', { mono: true, readOnly: template }),
+      advanced.append(textField('ID de línea', line, 'key', { mono: true, readOnly: template && !newLocal }),
         textField('Prioridad', line, 'priority', { max: 12, numeric: true, readOnly: readOnlyRegistration }));
     }
     const localization = line.computedText
@@ -611,7 +648,7 @@
       : textField('Clave de traducción', line, 'localization', { mono: true });
     if (localization) advanced.append(localization);
     container.append(advanced);
-    if (!template) container.append(button('Eliminar línea', () => {
+    if (!template || newLocal || (slot.kind === 'forwarded' && slot.statementEnd)) container.append(button('Eliminar línea', () => {
       confirmAction('Eliminar línea', 'Se eliminará esta línea y su conexión de salida.', () => {
         project.lines = project.lines.filter(item => item !== line);
         select(line.source, linesFor(line.source)[0]?.id);
@@ -621,10 +658,10 @@
     return container;
   }
 
-  function idFor(prefix) {
+  function idFor(prefix, keyFor = id => id) {
     let id;
     do { id = `${prefix}_${++nextId}`; }
-    while (project.states.some(state => state.id === id || state.token === id) || project.lines.some(line => line.id === id || line.key === id));
+    while (project.states.some(state => state.id === id || state.token === id) || project.lines.some(line => line.id === id || line.key === keyFor(id)));
     return id;
   }
 
@@ -652,38 +689,59 @@
     inspector.querySelector('input')?.focus({ preventScroll: true });
   }
 
-  function addLine(state) {
-    if (project.lines.length >= 1000) { notice('El proyecto admite hasta 1000 líneas.'); return; }
-    const id = idFor('cq_linea');
-    const speaker = linesFor(state.id)[0]?.speaker ?? (state.id === project.entry ? 'player' : 'npc');
-    const line = { id, source: state.id, speaker, destination: '', key: id, text: '', localization: '', condition: '', consequence: '', priority: '100' };
-    if (project.csharp) {
-      const selected = findLine(selectedLine);
-      const slot = (selected?.source === state.id ? selected.slot : undefined)
-        ?? linesFor(state.id)[0]?.slot ?? project.lines.find(item => item.destination === state.id)?.slot ?? lastSlot;
-      const available = registrations();
-      if (available[slot]?.template) {
-        notice('Añade las líneas de esta plantilla en su método C# de registro.');
-        return;
-      }
-      line.slot = slot;
-      line.priority = available[slot].lines[0].priority;
+  function newForwardedLine(slot, line) {
+    return slot?.kind === 'forwarded' && line.id !== slot.originalId;
+  }
+
+  function linePlacement(state) {
+    if (project.lines.length >= 1000) return { reason: 'El proyecto admite hasta 1000 líneas.' };
+    if (!project.csharp) return {};
+    const available = registrations();
+    const canAdd = index => available[index] && (!available[index].template || available[index].writers?.length);
+    const selected = findLine(selectedLine);
+    const outgoing = linesFor(state.id);
+    const attached = outgoing.length ? outgoing : project.lines.filter(line => line.destination === state.id);
+    const neighbor = (selected?.source === state.id && canAdd(selected.slot) ? selected : null)
+      ?? attached.find(line => canAdd(line.slot));
+    if (neighbor) return { slot: neighbor.slot, neighbor };
+    if (!attached.length) {
+      const slot = canAdd(lastSlot) ? lastSlot : available.findIndex((_, index) => canAdd(index));
+      if (slot >= 0) return { slot };
     }
+    return { reason: 'El registro C# de este estado no ofrece un lugar seguro para insertar líneas.' };
+  }
+
+  function addLine(state) {
+    const { slot, neighbor, reason } = linePlacement(state);
+    if (reason) { notice(reason); return; }
+    const registration = registrations()[slot];
+    const writer = registration?.writers?.find(writer => writer.speaker === neighbor?.speaker) ?? registration?.writers?.[0];
+    const keyFor = id => writer ? writer.prefix + id + writer.suffix : id;
+    const id = idFor('cq_linea', keyFor);
+    const speaker = writer?.speaker ?? linesFor(state.id)[0]?.speaker ?? (state.id === project.entry ? 'player' : 'npc');
+    const condition = writer?.callbacks.condition && neighbor?.source === state.id ? neighbor.condition : '';
+    const line = { id, source: state.id, speaker, destination: '', key: keyFor(id), text: '', localization: '', condition, consequence: '', priority: writer?.priority ?? registration?.lines[0].priority ?? '100' };
+    if (registration) line.slot = slot;
     project.lines.push(line);
     select(state.id, id);
     change();
     inspector.querySelector('textarea')?.focus({ preventScroll: true });
   }
 
+  function stateDeletionReason(state) {
+    const outgoing = project.lines.some(line => line.source === state.id);
+    const incoming = project.lines.some(line => line.destination === state.id && line.source !== state.id);
+    if (incoming && outgoing) return 'Para eliminar el estado, desvincula o redirige las líneas que llegan y elimina las líneas que salen.';
+    if (incoming) return 'Para eliminar el estado, desvincula o redirige las líneas que llegan.';
+    if (outgoing) return 'Para eliminar el estado, elimina antes sus líneas de salida.';
+    return '';
+  }
+
   function deleteState(state) {
-    const inbound = project.lines.filter(line => line.destination === state.id && line.source !== state.id).length;
-    const detail = inbound ? ` Se quedarán sin destino ${inbound} ${inbound === 1 ? 'línea' : 'líneas'} de otros estados.` : '';
-    confirmAction('Eliminar estado', `Se eliminará «${titleOf(state)}» con sus líneas.${detail}`, () => {
+    if (stateDeletionReason(state)) return;
+    confirmAction('Eliminar estado', `Se eliminará «${titleOf(state)}».`, () => {
+      if (stateDeletionReason(state)) return;
       project.states = project.states.filter(item => item !== state);
-      project.lines = project.lines.filter(line => line.source !== state.id);
-      for (const line of project.lines) {
-        if (line.destination === state.id) line.destination = '';
-      }
       if (project.entry === state.id) project.entry = project.states.find(item => !item.external)?.id ?? '';
       select(project.entry || project.states[0]?.id, linesFor(project.entry)[0]?.id);
       change();

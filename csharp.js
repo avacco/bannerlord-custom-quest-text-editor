@@ -489,7 +489,7 @@ const CSharpDialogue = (() => {
       return local && local.body + 1 === local.receiver && tokens[local.body].pair === local.end + 2;
     });
 
-    return slots.flatMap(slot => {
+    const expanded = slots.flatMap(slot => {
       if (!candidates.includes(slot)) return [slot];
       const { method, owner, register } = slot.local;
       if (candidates.some(other => other !== slot && other.local.method.name === method.name && other.local.owner === owner)) return [slot];
@@ -516,6 +516,7 @@ const CSharpDialogue = (() => {
           && tokens.slice(...range).some(token => token.value === name));
         if (!textParameter || usedElsewhere(textParameter, 'text')) return [slot];
         const canRedirect = destinationParameter && !usedElsewhere(destinationParameter, 'outputToken');
+        const writer = localWriter(tokens, slot.lines[0], method.name, parameters, forwarded, parameterName, usedElsewhere);
 
         return calls.map(call => {
           const supplied = args(tokens, call + 1, [...parameters.keys()]);
@@ -544,7 +545,10 @@ const CSharpDialogue = (() => {
             clickable: code('clickableConditionDelegate'), persuasion: '', priority: slot.lines[0].priority,
           };
           const destinationRange = destination ? { start: tokens[destination[0]].start, end: tokens[destination[1] - 1].end } : null;
-          return { kind: 'forwarded', template: true, origin: method.name, lines: [line], destinationRange,
+          // Insert only beside independent statements in the function that owns the helper.
+          const standalone = tokens[call].enclosing === owner && ['{', '}', ';'].includes(tokens[call - 1]?.value);
+          return { kind: 'forwarded', template: true, origin: method.name, lines: [line], destinationRange, owner, writer,
+            statementEnd: standalone ? tokens[end + 1].end : undefined,
             start: tokens[call].start, end: tokens[end].end, lineNumber: lineAt(call) };
         });
       } catch (error) {
@@ -552,6 +556,60 @@ const CSharpDialogue = (() => {
         return [slot];
       }
     });
+    const writersByScope = new Map();
+    for (const { owner, writer } of expanded) {
+      if (!writer) continue;
+      if (!writersByScope.has(owner)) writersByScope.set(owner, new Set());
+      writersByScope.get(owner).add(writer);
+    }
+    for (const slot of expanded) {
+      const writer = slot.writer;
+      if (!slot.statementEnd || !writer) continue;
+      const alternatives = [...writersByScope.get(slot.owner)].filter(other => other.speaker !== writer.speaker
+        && other.prefix === writer.prefix && other.suffix === writer.suffix);
+      slot.writers = alternatives.length === 1 ? [writer, alternatives[0]] : [writer];
+    }
+    return expanded;
+  }
+
+  function localWriter(tokens, { speaker, priority }, name, parameters, forwarded, parameterName, usedElsewhere) {
+    const [start, end] = forwarded.get('id') ?? [];
+    const from = parameterName(forwarded.get('inputToken'));
+    const to = parameterName(forwarded.get('outputToken'));
+    const text = parameterName(forwarded.get('text'));
+    if (!from || !to || !text || start === undefined || (end - start) % 2 !== 1) return null;
+    let id;
+    let prefix = '';
+    let suffix = '';
+    try {
+      for (let i = start; i < end; i += 2) {
+        if (i + 1 < end && tokens[i + 1].value !== '+') return null;
+        const parameter = parameterName([i, i + 1]);
+        if (parameter) {
+          if (id) return null;
+          id = parameter;
+        } else {
+          const value = literal(tokens, [i, i + 1], 'El ID');
+          if (id) suffix += value;
+          else prefix += value;
+        }
+      }
+    } catch { return null; }
+    const required = { id, inputToken: from, outputToken: to, text };
+    if (!id || new Set(Object.values(required)).size !== 4
+      || Object.entries(required).some(([key, parameter]) => usedElsewhere(parameter, key))) return null;
+
+    const callbacks = {};
+    for (const [property, key] of [['condition', 'conditionDelegate'], ['consequence', 'consequenceDelegate'], ['clickable', 'clickableConditionDelegate']]) {
+      const range = forwarded.get(key);
+      if (!range || (range[1] - range[0] === 1 && tokens[range[0]].value === 'null')) continue;
+      const parameter = parameterName(range);
+      if (!parameter || usedElsewhere(parameter, key)) return null;
+      callbacks[property] = parameter;
+    }
+    const mapped = new Set([...Object.values(required), ...Object.values(callbacks)]);
+    if ([...parameters].some(([parameter, fallback]) => !mapped.has(parameter) && !fallback)) return null;
+    return { speaker, priority, name, from, to, text, id, prefix, suffix, callbacks };
   }
 
   function issueRegistrations(source, tokens, symbols, lineAt) {
@@ -690,6 +748,11 @@ const CSharpDialogue = (() => {
     const expanded = expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn);
     expanded.push(...issueRegistrations(source, tokens, symbols, lineAt));
     expanded.sort((a, b) => a.start - b.start);
+    let count = 0;
+    for (const slot of expanded) {
+      if (slot.kind === 'forwarded') slot.originalId = 'linea_' + (count + 1);
+      count += slot.lines.length;
+    }
     return { slots: expanded, warnings };
   }
 
@@ -868,16 +931,51 @@ const CSharpDialogue = (() => {
     function replace(start, end, value) {
       edits.push({ start, end, value });
     }
+    function localCall(slot, line) {
+      const writer = slot.writers?.find(candidate => candidate.speaker === line.speaker);
+      const from = tokens.get(line.source);
+      const to = tokens.get(line.destination);
+      if (!writer || from === undefined || to === undefined || line.priority !== writer.priority
+        || !line.key.startsWith(writer.prefix) || !line.key.endsWith(writer.suffix)
+        || line.key.length <= writer.prefix.length + writer.suffix.length || line.repeat || line.persuasion || line.listener || line.speakerCallback) {
+        throw new Error('La línea «' + line.key + '» necesita un registro compatible con «' + slot.origin + '».');
+      }
+      const id = line.key.slice(writer.prefix.length, line.key.length - writer.suffix.length);
+      const values = [`${writer.id}: ${quote(id)}`, `${writer.from}: ${quote(from)}`, `${writer.to}: ${quote(to)}`, `${writer.text}: ${dialogueText(line)}`];
+      for (const property of ['condition', 'consequence', 'clickable']) {
+        const name = writer.callbacks[property];
+        if (name) values.push(`${name}: ${line[property] || 'null'}`);
+        else if (line[property]) throw new Error('La función «' + writer.name + '» no admite ese delegado.');
+      }
+      return `${writer.name}(${values.join(', ')});`;
+    }
     for (const [index, slot] of parsed.slots.entries()) {
       const offset = Math.max(source.lastIndexOf('\r', slot.start - 1), source.lastIndexOf('\n', slot.start - 1)) + 1;
       const indent = source.slice(offset, slot.start).match(/^\s*/)[0] + '    ';
       const lines = project.lines.filter(line => line.slot === index);
       const originalLines = bySlot.get(index) ?? [];
       if (slot.kind === 'forwarded' || slot.kind === 'issue-text') {
-        const [line] = lines;
+        const line = slot.kind === 'forwarded' ? lines.find(item => item.id === slot.originalId) : lines[0];
+        if (slot.kind === 'forwarded' && slot.statementEnd) {
+          const additions = lines.filter(item => item !== line).map(item => localCall(slot, item));
+          const indentation = indent.slice(0, -4);
+          const addedCode = additions.join(newline + indentation);
+          if (!line) {
+            replace(slot.start, slot.statementEnd, addedCode);
+            continue;
+          }
+          if (additions.length) {
+            const trailing = /^[\t ]*(?:\/\/[^\r\n]*)?(?:\r\n|\r|\n)/.exec(source.slice(slot.statementEnd));
+            const position = slot.statementEnd + (trailing?.[0].length ?? 0);
+            const text = trailing ? indentation + addedCode + newline : newline + indentation + addedCode;
+            replace(position, position, text);
+          }
+        } else if (lines.length !== 1 || !line) {
+          throw new Error('«' + slot.origin + '» debe conservar su registro original.');
+        }
         const [raw] = slot.lines;
         const properties = ['key', 'speaker', 'condition', 'consequence', 'priority', 'clickable', 'persuasion'];
-        if (lines.length !== 1 || tokens.get(line.source) !== raw.from
+        if (tokens.get(line.source) !== raw.from
           || properties.some(key => (line[key] ?? '') !== (raw[key] ?? ''))) {
           throw new Error('«' + slot.origin + '» debe conservar su registro original.');
         }

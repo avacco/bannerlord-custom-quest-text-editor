@@ -200,6 +200,26 @@ h1 { margin: 0; font-size: .98rem; font-weight: 650; }
 .field :is(:disabled, :read-only):is(input, textarea), .field select:disabled { color: var(--muted); }
 .inspector-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 14px; flex-wrap: wrap; }
 .inspector-actions button { padding: 6px 8px; }
+.section-bar, .inspector-actions { position: relative; }
+.blocked-action { display: inline-flex; border-radius: 7px; cursor: help; }
+.blocked-action button { pointer-events: none; }
+.action-tooltip {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  bottom: calc(100% + 4px);
+  padding: 8px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--page);
+  color: var(--text);
+  font-size: .8rem;
+  line-height: 1.4;
+  box-shadow: 0 3px 10px #0006;
+  visibility: hidden;
+  pointer-events: none;
+}
+.blocked-action:is(:hover, :focus-visible) .action-tooltip { visibility: visible; }
 .hint { color: var(--muted); line-height: 1.48; font-size: .875rem; overflow-wrap: anywhere; }
 
 dialog { width: min(620px, calc(100vw - 30px)); max-height: calc(100dvh - 36px); padding: 0; border: 1px solid #55584a; background: var(--panel); color: var(--text); border-radius: 12px; box-shadow: 0 16px 60px #0009; }

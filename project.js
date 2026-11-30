@@ -146,19 +146,29 @@ const DialogueProject = (() => {
       const label = line.key || states.get(line.source)?.title || 'Línea sin ID';
       const source = states.get(line.source);
       const slot = registration?.slots[line.slot];
+      const localAddition = slot?.kind === 'forwarded' && line.id !== slot.originalId;
       if (!source || source.external) errors.push(`«${label}» necesita un estado de origen interno.`);
       bySource.get(line.source)?.push(line);
       if (!states.has(line.destination)) errors.push(`«${label}» necesita un destino.`);
       const localized = line.localization && line.localization !== '!';
       if (!line.text.trim() && !localized && !(project.csharp?.parser >= 2 && line.consequence)) errors.push(`«${label}» necesita texto o una clave de traducción.`);
-      if (slot?.kind !== 'flow' && !slot?.template) {
+      if (slot?.kind !== 'flow' && (!slot?.template || localAddition)) {
         if (!tokenPattern.test(line.key)) errors.push(`«${label}» necesita un ID de línea válido, sin espacios.`);
-        else if (keys.has(line.key)) errors.push(`El ID de línea «${line.key}» está repetido.`);
+        else if (keys.has(line.key) || (localAddition && project.lines.some(other => other !== line && other.key === line.key))) {
+          errors.push(`El ID de línea «${line.key}» está repetido.`);
+        }
         keys.add(line.key);
       }
       if (line.localization && line.localization !== '!' && !tokenPattern.test(line.localization)) errors.push(`«${label}» tiene una clave de traducción inválida.`);
       if (registration) {
         if (!slot) errors.push(`«${label}» necesita un registro C# de origen.`);
+        if (localAddition) {
+          const writer = slot.writers?.find(candidate => candidate.speaker === line.speaker);
+          if (!writer) errors.push(`«${label}» necesita una función auxiliar compatible con quien habla.`);
+          else if (!line.key.startsWith(writer.prefix) || !line.key.endsWith(writer.suffix) || line.key.length <= writer.prefix.length + writer.suffix.length) {
+            errors.push(`El ID «${label}» debe seguir el formato «${writer.prefix}…${writer.suffix}» de ${writer.name}.`);
+          }
+        }
         if (line.persuasion && (slot?.kind !== 'flat' || line.speaker !== 'player' || line.repeat)) errors.push(`«${label}» requiere una opción del jugador de CampaignGameStarter para la persuasión.`);
         if (line.speakerCallback && line.speaker === 'player') errors.push(`«${label}» solo admite el delegado del hablante en una línea de PNJ.`);
         for (const property of ['condition', 'consequence', 'clickable', 'persuasion', 'listener', 'speakerCallback']) {
