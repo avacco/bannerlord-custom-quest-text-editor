@@ -419,6 +419,39 @@ const CSharpDialogue = (() => {
     return null;
   }
 
+  function typeScopes(tokens) {
+    const namespaces = new Map();
+    const types = new Map();
+    let fileNamespace = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const { value, enclosing } = tokens[i];
+      if (value === 'namespace') {
+        let end = i + 2;
+        while (tokens[end]?.value === '.' && /^\w+$/.test(tokens[end + 1]?.value ?? '')) end += 2;
+        const name = tokens.slice(i + 1, end).map(token => token.value).join('');
+        const qualified = [namespaces.get(enclosing) ?? fileNamespace, name].filter(Boolean).join('.');
+        if (tokens[end]?.value === '{') namespaces.set(end, qualified);
+        if (tokens[end]?.value === ';') fileNamespace = qualified;
+      } else if (['class', 'struct', 'interface'].includes(value) && /^\w+$/.test(tokens[i + 1]?.value ?? '')) {
+        let body = i + 2;
+        while (body < tokens.length && !['{', ';', '}', ')'].includes(tokens[body].value)) body++;
+        if (tokens[body]?.value !== '{' || tokens[body].pair < body) continue;
+        const prefix = types.get(enclosing)?.name ?? namespaces.get(enclosing) ?? fileNamespace;
+        const name = [prefix, tokens[i + 1].value].filter(Boolean).join('.');
+        const partial = tokens[i - 1]?.value === 'partial' && tokens[i + 2]?.value !== '<';
+        types.set(body, { name, partial });
+      }
+    }
+    return types;
+  }
+
+  function containingType(tokens, types, index) {
+    for (let scope = tokens[index]?.enclosing; scope !== undefined; scope = tokens[scope].enclosing) {
+      if (types.has(scope)) return types.get(scope);
+    }
+    return null;
+  }
+
   function sourceSymbols(tokens) {
     const definitions = new Map();
     const callSites = new Map();
@@ -498,6 +531,66 @@ const CSharpDialogue = (() => {
     return { resolve, symbol, definitionAt, callSites, visible };
   }
 
+  function forwardingDefinition(source, tokens, method, register, line, receiver) {
+    const parameters = new Map();
+    for (const [start, end] of ranges(tokens, method.open + 1, tokens[method.open].pair)) {
+      let equals = start;
+      while (equals < end && tokens[equals].value !== '=') equals++;
+      const name = tokens[equals - 1]?.value;
+      const type = tokens.slice(start, equals - 1).map(token => token.value).join('');
+      if (!/^\w+$/.test(name ?? '') || !/^\w+(?:\.\w+)*$/.test(type)) throw new Error('Firma auxiliar no reconocida.');
+      parameters.set(name, equals < end ? [equals + 1, end] : undefined);
+    }
+    const forwarded = args(tokens, register + 1, flatParams);
+    const parameterName = range => range && range[1] - range[0] === 1 && parameters.has(tokens[range[0]].value)
+      ? tokens[range[0]].value : undefined;
+    const textParameter = parameterName(forwarded.get('text'));
+    const destinationParameter = parameterName(forwarded.get('outputToken'));
+    const usedElsewhere = (name, except) => [...forwarded].some(([key, range]) => key !== except
+      && tokens.slice(...range).some(token => token.value === name));
+    if (!textParameter || usedElsewhere(textParameter, 'text') || (receiver && usedElsewhere(receiver))) return null;
+    const canRedirect = destinationParameter && !usedElsewhere(destinationParameter, 'outputToken');
+    const writer = forwardingWriter(tokens, line, method.name, parameters, forwarded, parameterName, usedElsewhere, receiver);
+    return { source, tokens, name: method.name, parameters, forwarded, parameterName, textParameter, destinationParameter, canRedirect, writer, line, receiver };
+  }
+
+  function forwardedCall(source, tokens, call, definition, symbols, lineAt, owner) {
+    const supplied = args(tokens, call + 1, [...definition.parameters.keys()]);
+    const code = key => {
+      const range = definition.forwarded.get(key);
+      const name = definition.parameterName(range);
+      return supplied.has(name) ? readCode(source, tokens, supplied.get(name))
+        : readCode(definition.source, definition.tokens, name ? definition.parameters.get(name) : range);
+    };
+    function identifier(key) {
+      const [start, end] = definition.forwarded.get(key);
+      let value = '';
+      for (let i = start; i < end; i += 2) {
+        if (i + 1 < end && definition.tokens[i + 1].value !== '+') throw new Error('Ruta auxiliar calculada.');
+        const name = definition.parameterName([i, i + 1]);
+        value += supplied.has(name) ? literal(tokens, supplied.get(name), 'La ruta auxiliar')
+          : literal(definition.tokens, name ? definition.parameters.get(name) : [i, i + 1], 'La ruta auxiliar');
+      }
+      return value;
+    }
+    const text = sourceText(source, tokens, supplied.get(definition.textParameter), false, true, symbols);
+    const end = tokens[call + 1].pair;
+    const destination = definition.canRedirect && supplied.get(definition.destinationParameter);
+    const receiver = definition.receiver && readCode(source, tokens, supplied.get(definition.receiver));
+    if (definition.receiver && !receiver) throw new Error('Falta el receptor del registro auxiliar.');
+    const line = {
+      speaker: definition.line.speaker, key: identifier('id'), from: identifier('inputToken'), to: identifier('outputToken'),
+      ...text, condition: code('conditionDelegate'), consequence: code('consequenceDelegate'),
+      clickable: code('clickableConditionDelegate'), persuasion: '', priority: definition.line.priority,
+    };
+    const destinationRange = destination ? { start: tokens[destination[0]].start, end: tokens[destination[1] - 1].end } : null;
+    const standalone = tokens[call].enclosing === owner && ['{', '}', ';'].includes(tokens[call - 1]?.value);
+    const writer = !receiver || /^@?\w+$/.test(receiver) ? definition.writer : null;
+    return { kind: 'forwarded', template: true, origin: definition.name, lines: [line], destinationRange, owner, writer,
+      forwardedReceiver: receiver, statementEnd: standalone ? tokens[end + 1].end : undefined,
+      start: tokens[call].start, end: tokens[end].end, lineNumber: lineAt(call) };
+  }
+
   function expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn) {
     const candidates = slots.filter(slot => {
       if (slot.kind !== 'flat' || slot.lines[0].repeat) return false;
@@ -505,7 +598,7 @@ const CSharpDialogue = (() => {
       return local && local.body + 1 === local.receiver && tokens[local.body].pair === local.end + 2;
     });
 
-    const expanded = slots.flatMap(slot => {
+    return slots.flatMap(slot => {
       if (!candidates.includes(slot)) return [slot];
       const { method, owner, register } = slot.local;
       if (candidates.some(other => other !== slot && other.local.method.name === method.name && other.local.owner === owner)) return [slot];
@@ -514,81 +607,32 @@ const CSharpDialogue = (() => {
       if (!calls.length) return [slot];
 
       try {
-        const parameters = new Map();
-        for (const [start, end] of ranges(tokens, method.open + 1, tokens[method.open].pair)) {
-          let equals = start;
-          while (equals < end && tokens[equals].value !== '=') equals++;
-          const name = tokens[equals - 1]?.value;
-          const type = tokens.slice(start, equals - 1).map(token => token.value).join('');
-          if (!/^\w+$/.test(name ?? '') || !/^\w+(?:\.\w+)*$/.test(type)) throw new Error('Firma auxiliar no reconocida.');
-          parameters.set(name, equals < end ? [equals + 1, end] : undefined);
-        }
-        const forwarded = args(tokens, register + 1, flatParams);
-        const parameterName = range => range && range[1] - range[0] === 1 && parameters.has(tokens[range[0]].value)
-          ? tokens[range[0]].value : undefined;
-        const textParameter = parameterName(forwarded.get('text'));
-        const destinationParameter = parameterName(forwarded.get('outputToken'));
-        const usedElsewhere = (name, except) => [...forwarded].some(([key, range]) => key !== except
-          && tokens.slice(...range).some(token => token.value === name));
-        if (!textParameter || usedElsewhere(textParameter, 'text')) return [slot];
-        const canRedirect = destinationParameter && !usedElsewhere(destinationParameter, 'outputToken');
-        const writer = localWriter(tokens, slot.lines[0], method.name, parameters, forwarded, parameterName, usedElsewhere);
-
-        return calls.map(call => {
-          const supplied = args(tokens, call + 1, [...parameters.keys()]);
-          const argument = name => supplied.get(name) ?? parameters.get(name);
-          const code = key => {
-            const range = forwarded.get(key);
-            const name = parameterName(range);
-            return readCode(source, tokens, name ? argument(name) : range);
-          };
-          const identifier = key => {
-            const [start, end] = forwarded.get(key);
-            let value = '';
-            for (let i = start; i < end; i += 2) {
-              if (i + 1 < end && tokens[i + 1].value !== '+') throw new Error('Ruta auxiliar calculada.');
-              const name = parameterName([i, i + 1]);
-              value += literal(tokens, name ? argument(name) : [i, i + 1], 'La ruta auxiliar');
-            }
-            return value;
-          };
-          const text = sourceText(source, tokens, supplied.get(textParameter), false, true, symbols);
-          const end = tokens[call + 1].pair;
-          const destination = canRedirect && supplied.get(destinationParameter);
-          const line = {
-            speaker: slot.lines[0].speaker, key: identifier('id'), from: identifier('inputToken'), to: identifier('outputToken'),
-            ...text, condition: code('conditionDelegate'), consequence: code('consequenceDelegate'),
-            clickable: code('clickableConditionDelegate'), persuasion: '', priority: slot.lines[0].priority,
-          };
-          const destinationRange = destination ? { start: tokens[destination[0]].start, end: tokens[destination[1] - 1].end } : null;
-          // Insert only beside independent statements in the function that owns the helper.
-          const standalone = tokens[call].enclosing === owner && ['{', '}', ';'].includes(tokens[call - 1]?.value);
-          return { kind: 'forwarded', template: true, origin: method.name, lines: [line], destinationRange, owner, writer,
-            statementEnd: standalone ? tokens[end + 1].end : undefined,
-            start: tokens[call].start, end: tokens[end].end, lineNumber: lineAt(call) };
-        });
+        const definition = forwardingDefinition(source, tokens, method, register, slot.lines[0]);
+        return definition ? calls.map(call => forwardedCall(source, tokens, call, definition, symbols, lineAt, owner)) : [slot];
       } catch (error) {
         warn(slot.lineNumber, method.name, error.message);
         return [slot];
       }
     });
+  }
+
+  function assignWriters(slots) {
     const writersByScope = new Map();
-    for (const { owner, writer } of expanded) {
+    for (const { owner, writer } of slots) {
       if (!writer) continue;
       if (!writersByScope.has(owner)) writersByScope.set(owner, new Set());
       writersByScope.get(owner).add(writer);
     }
-    for (const slot of expanded) {
+    for (const slot of slots) {
       const writer = slot.writer;
       if (!slot.statementEnd || !writer) continue;
       const alternatives = [...writersByScope.get(slot.owner)].filter(other => other.speaker !== writer.speaker
-        && other.prefix === writer.prefix && other.suffix === writer.suffix);
+        && Boolean(other.receiver) === Boolean(writer.receiver) && other.prefix === writer.prefix && other.suffix === writer.suffix);
       slot.writers = alternatives.length === 1 ? [writer, alternatives[0]] : [writer];
     }
-    return expanded;
   }
 
-  function localWriter(tokens, { speaker, priority }, name, parameters, forwarded, parameterName, usedElsewhere) {
+  function forwardingWriter(tokens, { speaker, priority }, name, parameters, forwarded, parameterName, usedElsewhere, receiver) {
     const [start, end] = forwarded.get('id') ?? [];
     const from = parameterName(forwarded.get('inputToken'));
     const to = parameterName(forwarded.get('outputToken'));
@@ -623,9 +667,88 @@ const CSharpDialogue = (() => {
       if (!parameter || usedElsewhere(parameter, key)) return null;
       callbacks[property] = parameter;
     }
-    const mapped = new Set([...Object.values(required), ...Object.values(callbacks)]);
+    const mapped = new Set([receiver, ...Object.values(required), ...Object.values(callbacks)]);
     if ([...parameters].some(([parameter, fallback]) => !mapped.has(parameter) && !fallback)) return null;
-    return { speaker, priority, name, from, to, text, id, prefix, suffix, callbacks };
+    return { speaker, priority, name, from, to, text, id, prefix, suffix, callbacks, receiver };
+  }
+
+  function partialWorkspace(files) {
+    const sources = new Map();
+    const declarations = new Map();
+    for (const { source } of files) {
+      if (!/\bpartial\b/.test(source)) continue;
+      const tokens = lex(source);
+      const types = typeScopes(tokens);
+      if (![...types.values()].some(type => type.partial)) continue;
+      sources.set(source, { types, tokens, wrappers: new Set(), localNames: new Set() });
+      for (let i = 1; i < tokens.length; i++) {
+        const name = tokens[i].value;
+        const open = tokens[i + 1];
+        if (!/^\w+$/.test(name) || open?.value !== '(' || open.pair < i
+          || !['{', '=>'].includes(tokens[open.pair + 1]?.value) || tokens[i - 1].value === 'new') continue;
+        const owner = types.get(tokens[i].enclosing);
+        if (owner?.partial) {
+          const key = owner.name + '.' + name;
+          if (!declarations.has(key)) declarations.set(key, []);
+          declarations.get(key).push({ source, tokens, method: { name, open: i + 1, body: open.pair + 1 } });
+        } else if (tokens[i - 1].value === 'void') {
+          sources.get(source).localNames.add(name);
+        }
+      }
+    }
+    const wrappers = new Map();
+    for (const [key, overloads] of declarations) {
+      if (overloads.length !== 1) continue;
+      const [{ source, tokens, method }] = overloads;
+      const { open, body } = method;
+      const register = body + 3;
+      const receiver = tokens[body + 1]?.value;
+      const name = tokens[register]?.value;
+      const close = tokens[register + 1]?.pair;
+      if (tokens[open - 2]?.value !== 'void' || tokens[body].value !== '{' || !/^\w+$/.test(receiver ?? '')
+        || tokens[body + 2]?.value !== '.' || !['AddDialogLine', 'AddPlayerLine'].includes(name)
+        || tokens[register + 1]?.value !== '(' || tokens[close + 1]?.value !== ';' || tokens[body].pair !== close + 2) continue;
+      const receiverParameter = ranges(tokens, open + 1, tokens[open].pair).some(([first, end]) => {
+        if (end - first < 2 || tokens[end - 1].value !== receiver) return false;
+        const type = readCode(source, tokens, [first, end - 1]);
+        return /^(?:\w+\s*\.\s*)*CampaignGameStarter$/.test(type);
+      });
+      if (!receiverParameter || /^\s*#/m.test(source.slice(tokens[body].end, tokens[close].end))) continue;
+      try {
+        const priorityCode = readCode(source, tokens, args(tokens, register + 1, flatParams).get('priority'));
+        const speaker = name === 'AddDialogLine' ? 'npc' : 'player';
+        const definition = forwardingDefinition(source, tokens, method, register,
+          { speaker, priority: priorityResolver(tokens)(priorityCode) }, receiver);
+        if (!definition?.writer) continue;
+        wrappers.set(key, definition);
+        sources.get(source).wrappers.add(tokens[body + 1].start);
+      } catch {
+        // Leave signatures outside the supported forwarding pattern as ordinary C#.
+      }
+    }
+    return { sources, wrappers };
+  }
+
+  function expandPartialRegistrations(source, index, wrappers, symbols, lineAt, warn) {
+    const { tokens, types, localNames } = index;
+    const slots = [];
+    for (const [name, calls] of symbols.callSites) {
+      if (localNames.has(name)) continue;
+      for (const call of calls) {
+        if (!['{', '}', ';', ')', 'else', ':'].includes(tokens[call - 1]?.value)) continue;
+        const type = containingType(tokens, types, call);
+        const definition = type?.partial && wrappers.get(type.name + '.' + name);
+        if (!definition) continue;
+        const owner = methodAt(tokens, call)?.body;
+        if (owner === undefined) continue;
+        try {
+          slots.push(forwardedCall(source, tokens, call, definition, symbols, lineAt, owner));
+        } catch (error) {
+          warn(lineAt(call), name, error.message);
+        }
+      }
+    }
+    return slots;
   }
 
   function issueRegistrations(source, tokens, symbols, lineAt) {
@@ -645,17 +768,7 @@ const CSharpDialogue = (() => {
     return slots;
   }
 
-  function parse(source, name, version = 1) {
-    const extended = version >= 2;
-    const tokens = lex(source);
-    const warnings = [];
-    const slots = [];
-    const symbols = extended ? sourceSymbols(tokens) : null;
-    const references = [];
-    const factories = new Set();
-    const methods = extended ? ['AddDialogLine', 'AddPlayerLine', 'AddDialogFlow', 'AddRepeatablePlayerLine']
-      : ['AddDialogLine', 'AddPlayerLine', 'AddDialogFlow'];
-    const questFields = new Set(['OfferDialogFlow', 'DiscussDialogFlow', 'QuestCharacterDialogFlow']);
+  function priorityResolver(tokens) {
     const constants = new Map();
     for (let i = 0; i + 5 < tokens.length; i++) {
       if (tokens[i].value !== 'const' || tokens[i + 1].value !== 'int' || tokens[i + 3].value !== '=') continue;
@@ -664,10 +777,25 @@ const CSharpDialogue = (() => {
       const value = tokens.slice(i + 4, end).map(token => token.value).join('');
       if (Number.isInteger(numberValue(value))) constants.set(tokens[i + 2].value, numberValue(value));
     }
-    const priorityFor = value => {
+    return value => {
       const priority = constants.get(value) ?? numberValue(value);
       return Number.isInteger(priority) && priority >= -2147483648 && priority <= 2147483647 ? String(priority) : '100';
     };
+  }
+
+  function parse(source, name, version = 1, workspace) {
+    const extended = version >= 2;
+    const partial = version >= 4 ? workspace?.sources.get(source) : undefined;
+    const tokens = partial?.tokens ?? lex(source);
+    const warnings = [];
+    const slots = [];
+    const symbols = extended ? sourceSymbols(tokens) : null;
+    const references = [];
+    const factories = new Set();
+    const methods = extended ? ['AddDialogLine', 'AddPlayerLine', 'AddDialogFlow', 'AddRepeatablePlayerLine']
+      : ['AddDialogLine', 'AddPlayerLine', 'AddDialogFlow'];
+    const questFields = new Set(['OfferDialogFlow', 'DiscussDialogFlow', 'QuestCharacterDialogFlow']);
+    const priorityFor = priorityResolver(tokens);
     const prefix = 'cq_forge_' + name.replace(/\.cs$/i, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 50) + '_';
     let flowNumber = 0;
 
@@ -734,6 +862,7 @@ const CSharpDialogue = (() => {
         } else {
           let receiverStart = i - 2;
           while (tokens[receiverStart - 1]?.value === '.' && receiverStart >= 2) receiverStart -= 2;
+          if (partial?.wrappers.has(tokens[receiverStart].start)) { i = end; continue; }
           const receiver = tokens.slice(receiverStart, i - 1).map(token => token.value).join('');
           if (!/^(?:@?[\p{L}_][\p{L}\p{N}_]*\.)*@?[\p{L}_][\p{L}\p{N}_]*$/u.test(receiver)
             || !['{', '}', ';', ')', 'else'].includes(tokens[receiverStart - 1]?.value) && receiverStart !== 0) {
@@ -762,6 +891,8 @@ const CSharpDialogue = (() => {
     }
     if (version < 3) return { slots, warnings };
     const expanded = expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn);
+    if (partial) expanded.push(...expandPartialRegistrations(source, partial, workspace.wrappers, symbols, lineAt, warn));
+    assignWriters(expanded);
     expanded.push(...issueRegistrations(source, tokens, symbols, lineAt));
     expanded.sort((a, b) => a.start - b.start);
     let count = 0;
@@ -834,18 +965,22 @@ const CSharpDialogue = (() => {
     return { version: 1, name: filename.replace(/\.cs$/i, '').slice(0, 100), entry, states, lines, csharp: { filename, source } };
   }
 
-  function importFile(source, filename) {
-    const parsed = parse(source, filename, 3);
+  function importFile(source, filename, workspace = partialWorkspace([{ source }])) {
+    const version = workspace.sources.has(source) ? 4 : 3;
+    const parsed = parse(source, filename, version, workspace);
     if (!parsed.slots.length) throw new Error(parsed.warnings[0] || 'No se encontraron registros de diálogos de Bannerlord.');
     const project = build(source, filename, parsed);
-    project.csharp.parser = 3;
+    project.csharp.parser = version;
     if (project.states.length > 250 || project.lines.length > 1000) throw new Error('El archivo supera el tamaño de grafo admitido.');
     analysis.set(project.csharp, parsed);
     return project;
   }
 
-  function registrations(document) {
-    if (!analysis.has(document)) analysis.set(document, parse(document.source, document.filename, document.parser));
+  function registrations(document, workspace) {
+    if (!analysis.has(document)) {
+      if (document.parser >= 4) workspace ??= partialWorkspace([document]);
+      analysis.set(document, parse(document.source, document.filename, document.parser, workspace));
+    }
     return analysis.get(document);
   }
 
@@ -958,6 +1093,7 @@ const CSharpDialogue = (() => {
       }
       const id = line.key.slice(writer.prefix.length, line.key.length - writer.suffix.length);
       const values = [`${writer.id}: ${quote(id)}`, `${writer.from}: ${quote(from)}`, `${writer.to}: ${quote(to)}`, `${writer.text}: ${dialogueText(line)}`];
+      if (writer.receiver) values.unshift(`${writer.receiver}: ${slot.forwardedReceiver}`);
       for (const property of ['condition', 'consequence', 'clickable']) {
         const name = writer.callbacks[property];
         if (name) values.push(`${name}: ${line[property] || 'null'}`);
@@ -1044,6 +1180,6 @@ const CSharpDialogue = (() => {
     return applyEdits(project.csharp.source, [...fileEdits(project, quote), ...extraEdits]);
   }
 
-  return { importFile, exportFile, fileEdits, applyEdits, registrations, expressionIsBalanced, localizationIndex, localizationReferences,
+  return { importFile, partialWorkspace, exportFile, fileEdits, applyEdits, registrations, expressionIsBalanced, localizationIndex, localizationReferences,
     syntax: { lex, ranges, args, readCode, expressionEnd, textReference, methodAt, sourceSymbols } };
 })();

@@ -25,6 +25,8 @@ La búsqueda de fuentes omite carpetas de compilación como `bin` y `obj` para e
 
 Si tienes el mod instalado con solo el binario, **Catálogos XML** permite editar las traducciones disponibles. Para acceder al grafo de diálogos, abre la carpeta que incluye las fuentes `.cs`.
 
+Para **CompanionStory**, abre la raíz que contiene `YsmayDialogue.cs`, `Scenes` y `Module`. **Archivo activo** permite cambiar entre el primer encuentro, la revancha, el reclutamiento y la primera batalla de Ysmay. **Probar diálogo** puede seguir las ramas que continúan en otra escena y el ZIP guarda cada cambio en su archivo de origen.
+
 También puedes trabajar con archivos sueltos.
 
 | Archivo | Cómo se usa |
@@ -58,7 +60,7 @@ En **Catálogos XML**, busca una clave y pulsa **Eliminar entrada** para quitarl
 - **Exportar C#** descarga una copia del archivo activo. En un proyecto creado desde cero, genera un método `AddDialogs` para integrar en un mod de Bannerlord. Configura los tokens de entrada y salida según la conversación a la que quieras conectarlo.
 - **Exportar XML** descarga una copia del catálogo elegido con las ediciones de entradas y los cambios aplicados en **XML completo**.
 
-La importación de C# es estática. Reconoce registros directos, flujos `DialogFlow`, las propiedades de texto de la oferta directa de `IssueBase` y llamadas a funciones locales sencillas que delegan el registro. En estas funciones puedes editar el texto literal y cambiar el destino cuando la función lo recibe como argumento directo. También busca las fuentes auxiliares de localización. Los diálogos que dependan de cálculos en tiempo de ejecución pueden aparecer como plantillas, referencias o avisos. Revisa la exportación en el proyecto del mod antes de compilarlo. Los cambios de C# se aplican al juego al recompilar el mod con sus fuentes.
+La importación de C# es estática. Reconoce registros directos, flujos `DialogFlow`, las propiedades de texto de la oferta directa de `IssueBase` y llamadas a funciones auxiliares sencillas que delegan el registro. Las funciones auxiliares pueden estar definidas en otro archivo de la misma clase parcial si se abren juntos. En sus llamadas puedes editar el texto literal y cambiar el destino cuando la función lo recibe como argumento directo. También busca las fuentes auxiliares de localización. Los diálogos que dependan de cálculos en tiempo de ejecución pueden aparecer como plantillas, referencias o avisos. Revisa la exportación en el proyecto del mod antes de compilarlo. Los cambios de C# se aplican al juego al recompilar el mod con sus fuentes.
 
 ## Un par de palabras humanas
 

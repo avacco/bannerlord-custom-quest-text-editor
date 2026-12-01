@@ -19,6 +19,7 @@
   let catalogs = [];
   let languageManifests = [];
   let textSources = [];
+  let dialogueHelpers = [];
   let content = { popups: [], quests: [], persuasion: [] };
   let modFolder = null;
   let importing = false;
@@ -368,7 +369,7 @@
     return field(label, control);
   }
 
-  function linkedSources(state) {
+  function linkedSources(state, source = project) {
     const token = state.token;
     const engineTokens = ['start', 'close_window', 'hero_main_options', 'lord_start', 'lord_pretalk', 'quest_discuss', 'issue_classic_quest_start'];
     if (!token || engineTokens.includes(token) || token.startsWith('cq_forge_')) return [];
@@ -380,7 +381,7 @@
     }
     const matches = [];
     for (const candidate of opened) {
-      if (candidate === project) continue;
+      if (candidate === source) continue;
       for (const target of candidate.states) {
         if (target.external) continue;
         if (target.token === token || matchesTemplate(token, target.token)
@@ -391,20 +392,20 @@
   }
 
   function textDescriptor(line, resolved = lineReference(line)) {
-    if (!line.computedText || !project.csharp) return { id: line.localization === '!' ? '' : line.localization, fallback: line.text };
+    if (!line.computedText) return { id: line.localization === '!' ? '' : line.localization, fallback: line.text };
     return resolved && StoryContent.currentText(resolved.file, resolved.reference);
   }
 
-  function lineVariants(line) {
-    if (!line.computedText || !project.csharp) return null;
-    if (!savedReferences.has(project.csharp)) {
-      savedReferences.set(project.csharp, CSharpDialogue.localizationReferences(project.csharp));
+  function lineVariants(line, source = project) {
+    if (!line.computedText || !source.csharp) return null;
+    if (!savedReferences.has(source.csharp)) {
+      savedReferences.set(source.csharp, CSharpDialogue.localizationReferences(source.csharp));
     }
-    return resolveVariants(savedReferences.get(project.csharp).get(line.id), project.csharp);
+    return resolveVariants(savedReferences.get(source.csharp).get(line.id), source.csharp);
   }
 
-  function lineReference(line) {
-    return selectedVariant(lineVariants(line));
+  function lineReference(line, source) {
+    return selectedVariant(lineVariants(line, source));
   }
 
   function resolveVariants(reference, file, owner = '', visited = new Set()) {
@@ -498,8 +499,9 @@
     return entry?.text ?? (descriptor?.fallback || (descriptor?.id ? `{=${descriptor.id}}` : line.text));
   }
 
-  function displayText(line) {
-    return BannerlordText.render(rawLineText(line), textConditions);
+  function displayText(line, source) {
+    const reference = lineReference(line, source);
+    return BannerlordText.render(rawLineText(line, reference), textConditions);
   }
 
   function refreshTextViews() {
@@ -1562,10 +1564,10 @@
     openModal('Contenido del mod', tabs, field({ popups: 'Ventana', quests: 'Misión', persuasion: 'Secuencia' }[kind], chooseItem), panel);
   }
 
-  function persuasionForLine(line) {
+  function persuasionForLine(line, source = project) {
     const method = /^(?:this\.)?([A-Za-z_]\w*)$/.exec(line.consequence.trim())?.[1];
     const matches = content.persuasion.filter(item => item.name === method);
-    return matches.find(item => item.file === project.csharp) ?? (matches.length === 1 ? matches[0] : null);
+    return matches.find(item => item.file === source.csharp) ?? (matches.length === 1 ? matches[0] : null);
   }
 
   function previewPersuasion(item, onBack) {
@@ -1622,15 +1624,27 @@
 
   function play() {
     if (DialogueProject.validate(project).errors.length) { showValidation(); return; }
-    const previewStart = findState(selectedState)?.id ?? project.entry;
+    const previewStart = { source: project, state: findState(selectedState) ?? findState(project.entry) };
     let current = previewStart;
     const history = [];
-    const active = new Set(project.lines.flatMap(line => [line.condition, line.clickable]).filter(Boolean));
+    const sources = new Set([project]);
+    for (const source of sources) {
+      for (const state of source.states.filter(state => state.external)) {
+        for (const { candidate } of linkedSources(state, source)) sources.add(candidate);
+      }
+    }
+    const active = new Set();
     const conditions = element('details', 'preview-conditions');
     const list = element('div', 'condition-list');
     const preview = element('div', 'preview-stage');
     const textNames = new Set();
-    for (const line of project.lines) variantConditions(lineVariants(line), variant => rawLineText(line, variant), textNames);
+    for (const source of sources) {
+      for (const line of source.lines) {
+        if (line.condition) active.add(line.condition);
+        if (line.clickable) active.add(line.clickable);
+        variantConditions(lineVariants(line, source), variant => rawLineText(line, variant ?? null), textNames);
+      }
+    }
     const textRules = textConditionControls(textNames, () => drawPreview(), false);
     for (const name of active) {
       const label = element('label', 'mono');
@@ -1643,35 +1657,55 @@
     }
     conditions.append(element('summary', '', 'Simular condiciones C#'), element('p', 'hint', 'Marca las condiciones que se tomarán como verdaderas en la simulación.'), list);
 
-    function paragraphFor(line) {
+    function paragraphFor(line, source) {
       const row = element('div', `preview-line ${line.speaker}`);
-      const text = displayText(line);
+      const text = displayText(line, source);
       row.append(element('span', `line-type ${line.speaker}`, speakerOf(line)), element('span', '', text));
       if (line.consequence) row.append(element('span', 'hint mono', `Acción asociada · ${line.consequence}`));
       return row;
     }
 
     function drawPreview(focusNext = false) {
-      const state = findState(current);
-      const cards = history.slice(-3).map(paragraphFor);
+      let { state, source } = current;
+      const links = state.external ? linkedSources(state, source) : [];
+      if (links.length === 1) {
+        const [{ candidate, target }] = links;
+        current = { source: candidate, state: target };
+        ({ state, source } = current);
+      }
+      const cards = history.slice(-3).map(({ line, source }) => paragraphFor(line, source));
       preview.replaceChildren(element('p', 'inspector-caption', titleOf(state)), ...cards);
+      const options = element('div', 'preview-options');
       if (state.external) {
-        const message = state.token === 'close_window' ? 'Fin de la conversación.' : `Continúa en el juego con «${state.token}».`;
-        preview.append(element('p', 'hint', message));
+        if (links.length) {
+          for (const { candidate, target } of links) options.append(button(candidate.name, () => {
+            current = { source: candidate, state: target };
+            drawPreview(true);
+          }));
+          preview.append(options);
+          if (focusNext) options.firstElementChild.focus();
+        } else {
+          const message = state.token === 'close_window' ? 'Fin de la conversación.' : `Continúa en el juego con «${state.token}».`;
+          preview.append(element('p', 'hint', message));
+        }
         return;
       }
-      const available = linesFor(current).filter(line => !line.condition || active.has(line.condition));
+      const available = source.lines.filter(line => line.source === state.id && (!line.condition || active.has(line.condition)));
       available.sort((a, b) => Number(b.priority) - Number(a.priority));
       if (!available.length) {
         preview.append(element('p', 'hint', 'Ninguna línea está disponible con estas condiciones.'));
         return;
       }
-      const options = element('div', 'preview-options');
       const npc = available.find(line => line.speaker === 'npc');
       const follow = line => {
-        history.push(line);
-        current = line.destination;
-        const persuasion = persuasionForLine(line);
+        const destination = source.states.find(state => state.id === line.destination);
+        if (!destination) {
+          preview.append(element('p', 'hint', 'La línea necesita un destino.'));
+          return;
+        }
+        history.push({ line, source });
+        current = { source, state: destination };
+        const persuasion = persuasionForLine(line, source);
         if (persuasion?.tasks.some(task => task.options.length)) {
           previewPersuasion(persuasion, () => {
             openModal('Probar diálogo', ...previewContents);
@@ -1682,11 +1716,11 @@
         drawPreview(true);
       };
       if (npc) {
-        preview.append(paragraphFor(npc));
+        preview.append(paragraphFor(npc, source));
         options.append(button('Continuar', () => follow(npc), 'primary'));
       } else {
         options.append(...available.map(line => {
-          const text = displayText(line);
+          const text = displayText(line, source);
           const choice = button(line.repeat ? `Lista dinámica · ${text}` : text, () => follow(line));
           choice.disabled = Boolean(line.clickable && !active.has(line.clickable));
           return choice;
@@ -1802,10 +1836,11 @@
     for (const file of dirtyStoryFiles) if (!files.includes(file)) dirtyStoryFiles.delete(file);
   }
 
-  function openDocuments(files, xml = [], active = 0, helpers = [], preferred = '', folder = null, manifests = []) {
+  function openDocuments(files, xml = [], active = 0, helpers = [], preferred = '', folder = null, manifests = [], registrationHelpers = helpers) {
     opened = files;
     modFolder = folder;
     languageManifests = manifests;
+    dialogueHelpers = registrationHelpers;
     textConditions.clear();
     $('export-folder').hidden = !folder;
     $('export-code').classList.toggle('primary', !folder);
@@ -1822,6 +1857,7 @@
 
   async function readSources(files, folder) {
     const projects = [];
+    const sources = [];
     const xml = [];
     const manifests = [];
     const helpers = [];
@@ -1853,19 +1889,31 @@
           xml.push(fileSource);
           continue;
         }
-        try {
-          const data = CSharpDialogue.importFile(source, file.name);
-          if (path) data.csharp.path = path;
-          projects.push(data);
-          for (const message of CSharpDialogue.registrations(data.csharp).warnings) warnings.push(label + ' · ' + message);
-        } catch (error) {
-          const members = sourceEntries(fileSource);
-          const auxiliary = members.some(entry => entry.reference.id || entry.reference.fallback || entry.reference.condition) || StoryContent.isRelevant(fileSource, members);
-          if (auxiliary) helpers.push(fileSource);
-          if (!/No se encontraron registros/.test(error.message) || (!auxiliary && !folder && files.length === 1)) throw error;
-        }
+        sources.push(fileSource);
       } catch (error) {
         warnings.push(label + ' · ' + error.message);
+      }
+    }
+    if (folder) sources.sort((first, second) => first.path.localeCompare(second.path));
+    const workspace = CSharpDialogue.partialWorkspace(sources);
+    for (const file of sources) {
+      const { source, filename, path } = file;
+      const label = path ?? filename;
+      try {
+        const data = CSharpDialogue.importFile(source, filename, workspace);
+        if (path) data.csharp.path = path;
+        projects.push(data);
+        for (const message of CSharpDialogue.registrations(data.csharp).warnings) warnings.push(label + ' · ' + message);
+      } catch (error) {
+        try {
+          const members = sourceEntries(file);
+          const auxiliary = workspace.sources.has(source)
+            || members.some(entry => entry.reference.id || entry.reference.fallback || entry.reference.condition) || StoryContent.isRelevant(file, members);
+          if (auxiliary) helpers.push(file);
+          if (!/No se encontraron registros/.test(error.message) || (!auxiliary && !folder && files.length === 1)) warnings.push(label + ' · ' + error.message);
+        } catch (failure) {
+          warnings.push(label + ' · ' + failure.message);
+        }
       }
     }
     return { projects, xml, manifests, helpers, warnings };
@@ -1998,12 +2046,13 @@
         const source = await files[0].text();
         const data = JSON.parse(source);
         if (data?.workspace === 1) {
+          const validSource = source => typeof source === 'string' && source.length <= 2_000_000;
           if (!Array.isArray(data.projects) || !data.projects.length || data.projects.length > 350 || !Array.isArray(data.catalogs)
             || !Number.isInteger(data.active) || (data.textSources !== undefined && !Array.isArray(data.textSources))
+            || (data.dialogueSources !== undefined && (!Array.isArray(data.dialogueSources) || !data.dialogueSources.every(validSource)))
             || (data.languageManifests !== undefined && !Array.isArray(data.languageManifests))) {
             throw new Error('El espacio de trabajo JSON no es válido.');
           }
-          const projects = data.projects.map(item => DialogueProject.importProject(JSON.stringify(item)));
           const helpers = data.textSources ?? [];
           const manifests = data.languageManifests ?? [];
           data.catalogs.forEach(catalog => LocalizationCatalog.read(catalog, true));
@@ -2012,8 +2061,12 @@
             sourceEntries(file);
             StoryContent.editsFor(file, DialogueProject.csharpString);
           }
+          const projectSources = data.projects.map(item => item?.csharp).filter(file => validSource(file?.source));
+          const registrationHelpers = data.dialogueSources?.map(source => ({ source })) ?? helpers;
+          const workspace = CSharpDialogue.partialWorkspace([...projectSources, ...registrationHelpers]);
+          const projects = data.projects.map(item => DialogueProject.importProject(JSON.stringify(item), workspace));
           replaceProject(() => {
-            openDocuments(projects, data.catalogs, data.active, helpers, data.language, null, manifests);
+            openDocuments(projects, data.catalogs, data.active, helpers, data.language, null, manifests, registrationHelpers);
             notice('Proyecto abierto.');
           });
         } else {
@@ -2035,7 +2088,8 @@
       const mergedHelpers = [...new Map([...textSources, ...helpers].map(file => [file.filename, file])).values()];
       if (projects.length) {
         replaceProject(() => {
-          openDocuments(projects, xml.length ? xml : catalogs, 0, mergedHelpers, language, null, xml.length || manifests.length ? manifests : languageManifests);
+          openDocuments(projects, xml.length ? xml : catalogs, 0, mergedHelpers, language, null,
+            xml.length || manifests.length ? manifests : languageManifests, helpers);
           reportImport(result);
         });
       } else {
@@ -2067,10 +2121,16 @@
   $('mod-folder').addEventListener('change', event => importSelection(event, true));
   $('save-project').addEventListener('click', () => {
     if (showPendingXml()) return;
-    const data = opened.length > 1 || catalogs.length || languageManifests.length || textSources.length
+    const partialSources = files => files.map(file => file.source).filter(source => /\bpartial\b/.test(source));
+    const originalSources = partialSources(dialogueHelpers);
+    const currentSources = partialSources(textSources);
+    const separateSources = opened.some(item => item.csharp?.parser >= 4)
+      && (originalSources.length !== currentSources.length || originalSources.some((source, index) => source !== currentSources[index]));
+    const data = opened.length > 1 || catalogs.length || languageManifests.length || textSources.length || separateSources
       ? { workspace: 1, projects: opened, catalogs: catalogs.map(catalog => ({
         filename: catalog.filename, path: catalog.path, source: LocalizationCatalog.generate(catalog),
       })), languageManifests: languageManifests.map(({ filename, path, source }) => ({ filename, path, source })),
+      ...(separateSources ? { dialogueSources: originalSources } : {}),
       textSources, language, active: opened.indexOf(project) } : project;
     download(`${JSON.stringify(data, null, 2)}\n`, 'application/json', `${fileName()}.json`);
     dirtyProjects.clear();

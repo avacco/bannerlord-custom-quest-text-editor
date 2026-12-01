@@ -51,7 +51,7 @@ const DialogueProject = (() => {
     return { version: 1, name: 'El mirador del valle', entry: 'entry', states, lines };
   }
 
-  function importProject(text) {
+  function importProject(text, workspace) {
     const data = JSON.parse(text);
     const string = (value, max) => typeof value === 'string' && value.length <= max;
     const position = value => Number.isFinite(value) && Math.abs(value) <= 1_000_000;
@@ -69,13 +69,13 @@ const DialogueProject = (() => {
         throw new Error('El proyecto contiene datos de origen C# inválidos.');
       }
       csharp = { filename, source };
-      if (parser === 2 || parser === 3) csharp.parser = parser;
+      if (parser === 2 || parser === 3 || parser === 4) csharp.parser = parser;
       if (string(path, 4096)) csharp.path = path;
       if (storyEdits !== undefined) {
         csharp.storyEdits = storyEdits;
         StoryContent.editsFor(csharp, csharpString);
       }
-      registrations = CSharpDialogue.registrations(csharp).slots;
+      registrations = CSharpDialogue.registrations(csharp, workspace).slots;
       if (!registrations.length) throw new Error('El origen C# ya no contiene registros compatibles.');
     }
     const stateIds = new Set();
