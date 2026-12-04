@@ -17,7 +17,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; color: var(--text); background: var(--page); }
+body { display: flex; flex-direction: column; height: 100dvh; margin: 0; min-width: 320px; color: var(--text); background: var(--page); }
 button, input, select, textarea { font: inherit; }
 button, .field input, .field textarea, .field select {
   color: var(--text);
@@ -38,17 +38,21 @@ button.danger { color: var(--red); }
 .mono, .code-icon { font-family: Consolas, monospace; }
 
 .topbar {
-  height: 72px;
+  min-height: 72px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 25px;
+  padding: 8px 25px;
   background: #23251f;
   border-bottom: 1px solid var(--edge);
 }
-.brand, .file-actions, .workspace-actions { display: flex; align-items: center; gap: 9px; }
+.brand, .file-actions, .save-actions, .workspace-actions { display: flex; align-items: center; gap: 9px; }
 .file-actions { flex-wrap: wrap; justify-content: flex-end; }
+.save-actions { flex-wrap: wrap; gap: 4px; }
+#save-status { color: var(--muted); font-size: .8rem; white-space: nowrap; }
+#save-status[data-state="pending"] { color: var(--amber); }
+#save-status[data-state="saved"] { color: var(--green); }
 .workspace-actions { max-width: calc(100% - 120px); flex-wrap: wrap; justify-content: flex-end; }
 .brand { gap: 13px; }
 .brand-mark {
@@ -74,7 +78,8 @@ button.danger { color: var(--red); }
 .code-icon { margin-right: 3px; }
 
 .workspace {
-  height: calc(100dvh - 72px);
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 345px;
   grid-template-rows: 73px minmax(0, 1fr);
@@ -192,6 +197,8 @@ h1 { margin: 0; font-size: .98rem; font-weight: 650; }
 .line-edit { margin-top: 14px; }
 .line-edit details { margin: 7px 0 12px; }
 .line-edit summary { cursor: pointer; color: var(--muted); font-size: .875rem; padding-bottom: 9px; }
+.animation-action { margin-bottom: 13px; }
+.animation-action[hidden] { display: none; }
 .source-links { display: grid; gap: 5px; margin: 0 0 13px; }
 .source-links button { text-align: left; overflow: hidden; text-overflow: ellipsis; }
 .text-catalog { margin: 10px 0 13px; font-size: .875rem; }
@@ -231,6 +238,11 @@ dialog::backdrop { background: #10120ec7; }
 .modal-content p:first-child { margin-top: 0; }
 .modal-content pre { max-height: 48vh; overflow: auto; white-space: pre; background: var(--page); border: 1px solid var(--edge); padding: 13px; border-radius: 7px; font: .84rem/1.55 Consolas, monospace; }
 .modal-actions { display: flex; justify-content: end; gap: 8px; margin-top: 15px; flex-wrap: wrap; }
+.animation-tags { display: grid; gap: 5px; margin: 0 0 16px; padding: 0; list-style: none; }
+.animation-tags[hidden] { display: none; }
+.animation-tags li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border: 1px solid var(--edge); border-radius: 7px; }
+.animation-tags li > div { min-width: 0; overflow-wrap: anywhere; }
+.animation-tags small { display: block; margin-top: 3px; }
 .preview-conditions { border: 1px solid var(--edge); border-radius: 7px; padding: 9px 12px; font-size: .875rem; }
 .preview-conditions summary { cursor: pointer; }
 .condition-list { display: grid; gap: 5px; margin-top: 9px; }
@@ -269,10 +281,11 @@ dialog::backdrop { background: #10120ec7; }
   .workspace-actions button { font-size: .8rem; padding-inline: 5px; }
 }
 @media (max-width: 700px) {
+  body { height: auto; }
   .topbar { height: auto; padding: 12px; flex-wrap: wrap; }
   .file-actions { justify-content: flex-start; gap: 6px; }
   .file-actions button { padding-left: 9px; padding-right: 9px; }
-  .workspace { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(420px, 61dvh) auto; }
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(420px, 61dvh) auto; }
   .workspace-bar { padding: 9px 12px; align-items: start; flex-direction: column; }
   .project-heading { width: 100%; }
   .workspace-actions { max-width: none; justify-content: flex-start; }

@@ -22,6 +22,7 @@
   let dialogueHelpers = [];
   let content = { popups: [], quests: [], persuasion: [] };
   let modFolder = null;
+  let savedWorkspace;
   let importing = false;
   let translations = new Map();
   let xmlVariants = new Map();
@@ -99,7 +100,15 @@
     const count = project.lines.length;
     const exits = project.states.filter(state => state.external).length;
     const size = `${count} ${count === 1 ? 'línea' : 'líneas'} · ${exits} ${exits === 1 ? 'salida' : 'salidas'}`;
-    $('project-summary').textContent = `${modFolder ? modFolder.name + ' · ' : ''}${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}${dirtyProjects.has(project) || dirtyCatalogs.size || dirtyStoryFiles.size || xmlDrafts.size ? ' · Sin guardar' : ''}`;
+    $('project-summary').textContent = `${modFolder ? modFolder.name + ' · ' : ''}${size}${project.csharp ? ' · C#' : ''}${catalogs.length ? ' · XML ' + catalogs.length : ''}${textSources.length ? ' · Fuentes de texto ' + textSources.length : ''}`;
+    const pending = hasUnsavedChanges();
+    const status = $('save-status');
+    const label = pending ? 'Cambios sin guardar' : savedWorkspace.saved ? 'Cambios guardados' : 'Sin cambios';
+    if (status.textContent !== label) status.textContent = label;
+    status.dataset.state = pending ? 'pending' : savedWorkspace.saved ? 'saved' : 'clean';
+    const undo = $('undo-project');
+    undo.disabled = !pending;
+    undo.title = savedWorkspace.saved ? 'Volver a la última versión guardada' : 'Volver a la versión inicial del proyecto';
     const { errors, warnings } = DialogueProject.validate(project);
     const issues = errors.length + warnings.length;
     $('validation-button').textContent = issues ? `Validación · ${issues}` : 'Validación';
@@ -579,19 +588,136 @@
     wrapper.append(conditionalPreview(() => entry.text).preview);
     input.addEventListener('input', () => {
       try {
-        if (xmlDrafts.has(entry.catalog)) throw new Error('Aplica o descarta el borrador de XML completo.');
-        entry.update(input.value);
+        updateCatalogText(entry, input.value);
       } catch (error) {
         input.value = entry.text;
         notice(error.message);
         return;
       }
-      dirtyCatalogs.add(entry.catalog);
       metadata();
       refreshTextViews();
       updateView?.();
     });
     return wrapper;
+  }
+
+  function updateCatalogText(entry, value) {
+    if (xmlDrafts.has(entry.catalog)) throw new Error('Aplica o descarta el borrador de XML completo.');
+    entry.update(value);
+    dirtyCatalogs.add(entry.catalog);
+  }
+
+  function animationSources(line, entries, displayed) {
+    function xmlSource(entry) {
+      return { label: [entry.language || 'Sin idioma', entry.id, entry.catalog.filename].join(' · '),
+        read: () => entry.text, write: entry.span && !xmlDrafts.has(entry.catalog) ? value => updateCatalogText(entry, value) : null,
+        hint: 'El cambio se aplica a los diálogos que usan esta entrada XML.' };
+    }
+    const sources = displayed ? [xmlSource(displayed)] : [];
+    const resolved = lineReference(line);
+    if (!line.computedText) {
+      sources.push({ label: project.csharp ? 'Texto C# · ' + project.csharp.filename : 'Texto del diálogo', read: () => line.text, max: 10000,
+        write(value) { line.text = value; dirtyProjects.add(project); } });
+    } else if (resolved?.reference.textRange) {
+      const { file, reference } = resolved;
+      sources.push({ label: 'Texto C# · ' + file.filename, read: () => StoryContent.currentText(file, reference).fallback, max: 10000,
+        write(value) { StoryContent.updateText(file, reference, value); dirtyStoryFiles.add(file); } });
+    }
+    return sources.concat(entries.filter(entry => entry !== displayed).map(xmlSource));
+  }
+
+  function editAnimations(sources) {
+    const { types, tags, replace } = BannerlordAnimation;
+    const source = element('select');
+    for (const [index, item] of sources.entries()) source.add(new Option(item.label, index));
+    const type = element('select');
+    for (const [key, definition] of Object.entries(types)) type.add(new Option(`${definition.label} [${key}]`, key));
+    const choice = element('select');
+    const list = element('ul', 'animation-tags');
+    const empty = element('p', 'hint', 'Esta versión del texto no tiene etiquetas de animación.');
+    const originHint = element('p', 'hint');
+    const hint = element('p', 'hint');
+    const error = element('p', 'binding-error');
+    error.setAttribute('role', 'alert');
+    const target = () => sources[Number(source.value)];
+
+    function applyText(text) {
+      try {
+        const item = target();
+        if (text === item.read()) return;
+        if (item.max && text.length > item.max) throw new Error('El texto supera el límite de 10 000 caracteres.');
+        item.write(text);
+        metadata();
+        refreshTextViews();
+        renderInspector();
+        refresh();
+      } catch (failure) { error.textContent = failure.message; }
+    }
+
+    const apply = button('Añadir etiqueta', () => {
+      const text = target().read();
+      const existing = tags(text).find(tag => tag.type === type.value);
+      applyText(existing ? replace(text, existing, choice.value) : `${text}[${type.value}:${choice.value}]`);
+    }, 'primary');
+
+    function refresh(resetChoice = false) {
+      const item = target();
+      const text = item.read();
+      const current = tags(text);
+      const selected = type.value;
+      const active = current.filter(tag => tag.type === selected);
+      const posture = current.filter(tag => tag.type === 'ib');
+      const gestures = current.filter(tag => tag.type === 'rb');
+      const knownPosture = posture.length > 0 && posture.every(tag => Object.hasOwn(types.ib.choices, tag.value));
+      const blocked = selected === 'rb' && !knownPosture ? 'Para añadir un gesto, elige primero una postura corporal del catálogo.'
+        : selected === 'ib' && gestures.some(tag => !Object.hasOwn(types.rb.choices, tag.value))
+          ? 'Quita el gesto personalizado antes de elegir una postura del catálogo.'
+          : active.length > 1 ? 'Hay varias etiquetas de este tipo. Puedes quitar cada una por separado.' : '';
+      const value = resetChoice ? active[0]?.value : choice.value || active[0]?.value;
+      const choices = Object.entries(types[selected].choices);
+      choice.replaceChildren(new Option('Selecciona una animación', ''), ...choices.map(([id, label]) => new Option(`${label} · ${id}`, id)));
+      choice.value = choices.some(([id]) => id === value) ? value : '';
+      choice.disabled = !item.write || Boolean(blocked);
+      type.disabled = !item.write;
+      apply.textContent = active.length ? 'Sustituir etiqueta' : 'Añadir etiqueta';
+      apply.disabled = choice.disabled || !choice.value || active[0]?.value === choice.value;
+      originHint.textContent = item.write ? item.hint ?? '' : 'Esta versión del texto está en modo de lectura.';
+      originHint.hidden = !originHint.textContent;
+      hint.textContent = blocked || ({
+        ib: 'Postura de pie. En una escena con el PNJ sentado o montado, el juego puede usar la postura de la escena.',
+        rb: 'Se reproduce una vez. La postura activa determina la variante del gesto.',
+        if: 'Si la línea también tiene una reacción facial [rf], el juego reproduce esa reacción.',
+        rf: 'Se reproduce una vez y tiene prioridad sobre la expresión facial en bucle [if].',
+      })[selected];
+      list.replaceChildren(...current.map(tag => {
+        const syntax = `[${tag.type}:${tag.value}]`;
+        const row = element('li');
+        const label = element('div');
+        const definition = types[tag.type];
+        const description = Object.hasOwn(definition.choices, tag.value) ? definition.choices[tag.value] : definition.label;
+        label.append(element('code', '', syntax), element('small', 'muted', description));
+        const remove = button('Quitar', () => applyText(replace(text, tag)), 'quiet danger');
+        remove.setAttribute('aria-label', 'Quitar ' + syntax);
+        remove.disabled = !item.write;
+        row.append(label, remove);
+        return row;
+      }));
+      list.hidden = !current.length;
+      empty.hidden = Boolean(current.length);
+      error.textContent = '';
+    }
+
+    source.addEventListener('change', () => refresh(true));
+    type.addEventListener('change', () => refresh(true));
+    choice.addEventListener('change', () => {
+      const current = tags(target().read()).find(tag => tag.type === type.value);
+      apply.disabled = !choice.value || current?.value === choice.value;
+    });
+    const actions = element('div', 'modal-actions');
+    actions.append(button('Cerrar', () => modal.close()), apply);
+    refresh(true);
+    openModal('Animaciones del PNJ', field('Versión del texto', source), originHint, list, empty,
+      field('Tipo de etiqueta', type), field('Animación', choice), hint, error, actions);
   }
 
   function renderInspector() {
@@ -663,6 +789,11 @@
     const displayed = displayEntry(xml, descriptor);
     const primary = displayed && (displayed.language === language || !displayed.language) ? displayed : null;
     const shown = displayText(line);
+    const sources = animationSources(line, xml, displayed);
+    const animations = actionButton('Animaciones del PNJ', () => editAnimations(sources), '',
+      sources.length ? '' : 'La línea usa un texto calculado que no se puede editar desde aquí.');
+    animations.classList.add('animation-action');
+    animations.hidden = line.speaker !== 'npc';
     const variations = textConditionControls(variantConditions(lineVariants(line)), name => {
       renderInspector();
       [...inspector.querySelectorAll('[data-text-condition]')].find(toggle => toggle.dataset.textCondition === name)?.focus();
@@ -681,6 +812,7 @@
         max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje', onInput: preview?.update,
       }),
       ...(preview ? [preview.preview] : []),
+      animations,
       selectField('Quién habla', line.speaker, [['player', 'Jugador'], ['npc', 'PNJ']].filter(([speaker]) =>
         !newLocal || slot.writers?.some(writer => writer.speaker === speaker)), value => {
         if (newLocal) {
@@ -692,6 +824,7 @@
           line.priority = next.priority;
         }
         line.speaker = value;
+        animations.hidden = value !== 'npc';
         if (newLocal) { renderInspector(); inspector.querySelector('[data-speaker]')?.focus({ preventScroll: true }); return; }
         const type = inspector.querySelector('.inspector-lines .active .line-type');
         type.className = `line-type ${line.speaker}`;
@@ -1364,8 +1497,8 @@
       createText, details, error, actions);
   }
 
-  function fileName() {
-    return project.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'dialogo';
+  function fileName(name = project.name) {
+    return name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'dialogo';
   }
 
   function exportCode() {
@@ -1420,11 +1553,14 @@
     return names;
   }
 
-  function storyTitle(kind, item) {
+  function storyItemLabel(kind, item) {
+    if (item.topic) return [item.owner, item.file.filename, item.topic].join(' · ');
     const field = item.fields.find(field => field.label === (kind === 'persuasion' ? 'Pregunta' : 'Título'))
       ?? (kind === 'popups' ? item.fields.find(field => field.label === 'Texto de la ventana') : undefined);
     const description = field && storyText(field).shown;
-    return description ? description.split('\n')[0].slice(0, 100) : item.name;
+    const title = description ? description.split('\n')[0].slice(0, 100) : item.name;
+    const extra = kind === 'quests' ? item.name : 'línea ' + item.line;
+    return `${title} · ${extra}`;
   }
 
   function sourceLocation(file, line) {
@@ -1486,8 +1622,7 @@
     }
     const chooseItem = element('select');
     for (const [index, item] of items.entries()) {
-      const extra = kind === 'quests' ? item.name : 'línea ' + item.line;
-      const option = element('option', '', `${storyTitle(kind, item)} · ${extra}`);
+      const option = element('option', '', storyItemLabel(kind, item));
       option.value = String(index);
       chooseItem.append(option);
     }
@@ -1499,8 +1634,7 @@
       const card = element('div');
       panel.replaceChildren(location);
       const updateView = () => {
-        const extra = kind === 'quests' ? item.name : 'línea ' + item.line;
-        chooseItem.selectedOptions[0].textContent = `${storyTitle(kind, item)} · ${extra}`;
+        chooseItem.selectedOptions[0].textContent = storyItemLabel(kind, item);
       };
       if (kind === 'quests') {
         const dialogue = opened.find(project => project.csharp === item.file);
@@ -1529,7 +1663,8 @@
           }
           const conditions = textConditionControls(storyConditions(item.fields), draw);
           draw();
-          openModal('Vista previa de ventana', ...(conditions ? [conditions] : []), body, actions);
+          const identity = item.topic ? [element('p', 'muted mono', storyItemLabel(kind, item))] : [];
+          openModal('Vista previa de ventana', ...identity, ...(conditions ? [conditions] : []), body, actions);
         }));
       }
       if (!item.fields.length) return;
@@ -1836,23 +1971,62 @@
     for (const file of dirtyStoryFiles) if (!files.includes(file)) dirtyStoryFiles.delete(file);
   }
 
-  function openDocuments(files, xml = [], active = 0, helpers = [], preferred = '', folder = null, manifests = [], registrationHelpers = helpers) {
-    opened = files;
+  function hasUnsavedChanges() {
+    return Boolean(dirtyProjects.size || dirtyCatalogs.size || dirtyStoryFiles.size || xmlDrafts.size);
+  }
+
+  function snapshotWorkspace(active, saved = false) {
+    return {
+      ...structuredClone({ projects: opened, helpers: textSources, manifests: languageManifests, registrationHelpers: dialogueHelpers }),
+      // Keep the imported XML alongside its saved edits so ZIP export can still compare against the original file.
+      xml: catalogs.map(catalog => ({ ...catalog, editedSource: LocalizationCatalog.generate(catalog) })),
+      preferred: language, active, saved,
+    };
+  }
+
+  function openDocuments({ projects, xml = [], active = 0, helpers = [], preferred = '', folder = null, manifests = [],
+    registrationHelpers = helpers, saved = false }, checkpoint) {
+    opened = projects;
     modFolder = folder;
     languageManifests = manifests;
     dialogueHelpers = registrationHelpers;
     textConditions.clear();
+    dirtyProjects.clear();
+    dirtyCatalogs.clear();
+    dirtyStoryFiles.clear();
+    xmlDrafts.clear();
     $('export-folder').hidden = !folder;
     $('export-code').classList.toggle('primary', !folder);
     setCatalogs(xml, preferred);
     setTextSources(helpers);
-    dirtyProjects.clear();
-    load(files[active] ?? files[0]);
+    savedWorkspace = checkpoint ?? snapshotWorkspace(active, saved);
+    load(projects[active] ?? projects[0]);
   }
 
   function replaceProject(action) {
-    if (dirtyProjects.size || dirtyCatalogs.size || dirtyStoryFiles.size || xmlDrafts.size) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
+    if (hasUnsavedChanges()) confirmAction('Cambiar de proyecto', 'Se perderán los cambios sin guardar del proyecto actual.', action);
     else action();
+  }
+
+  function undoWorkspace() {
+    const version = savedWorkspace.saved ? 'última versión guardada' : 'versión inicial del proyecto';
+    confirmAction('Deshacer cambios', `Se descartarán todos los cambios sin guardar. Volverás a la ${version}.`, () => {
+      try {
+        const restored = structuredClone(savedWorkspace);
+        restored.xml = restored.xml.map(({ editedSource, ...catalog }) => {
+          LocalizationCatalog.read(catalog, true);
+          if (editedSource !== catalog.source) LocalizationCatalog.replaceSource(catalog, editedSource);
+          return catalog;
+        });
+        const documents = restored.projects.map(item => item.csharp).filter(Boolean);
+        const workspace = CSharpDialogue.partialWorkspace([...documents, ...restored.registrationHelpers]);
+        for (const document of documents) CSharpDialogue.registrations(document, workspace);
+        openDocuments({ ...restored, folder: modFolder }, savedWorkspace);
+        notice(`Se restauró la ${version}.`);
+      } catch (error) {
+        openModal('No se pudieron deshacer los cambios', element('p', '', error.message));
+      }
+    });
   }
 
   async function readSources(files, folder) {
@@ -2003,7 +2177,7 @@
     renderGraph();
   });
   window.addEventListener('beforeunload', event => {
-    if (!dirtyProjects.size && !dirtyCatalogs.size && !dirtyStoryFiles.size && !xmlDrafts.size) return;
+    if (!hasUnsavedChanges()) return;
     event.preventDefault();
     event.returnValue = true;
   });
@@ -2014,8 +2188,8 @@
     renderGraph();
     renderInspector();
   });
-  $('new-project').addEventListener('click', () => replaceProject(() => openDocuments([DialogueProject.fresh()])));
-  $('load-demo').addEventListener('click', () => replaceProject(() => openDocuments([DialogueProject.demo()])));
+  $('new-project').addEventListener('click', () => replaceProject(() => openDocuments({ projects: [DialogueProject.fresh()] })));
+  $('load-demo').addEventListener('click', () => replaceProject(() => openDocuments({ projects: [DialogueProject.demo()] })));
   $('open-project').addEventListener('click', () => { if (!importing) $('project-file').click(); });
   $('open-folder').addEventListener('click', () => { if (!importing) $('mod-folder').click(); });
   $('open-folder').hidden = !('webkitdirectory' in $('mod-folder'));
@@ -2035,7 +2209,8 @@
           throw new Error(warnings[0] || 'La carpeta no contiene diálogos, contenido narrativo ni catálogos XML reconocibles.');
         }
         replaceProject(() => {
-          openDocuments(projects.length ? projects : [{ ...DialogueProject.fresh(), name: folder.name.slice(0, 100) }], xml, 0, helpers, language, folder, manifests);
+          openDocuments({ projects: projects.length ? projects : [{ ...DialogueProject.fresh(), name: folder.name.slice(0, 100) }],
+            xml, helpers, preferred: language, folder, manifests });
           reportImport(result, folder);
         });
         return;
@@ -2066,12 +2241,13 @@
           const workspace = CSharpDialogue.partialWorkspace([...projectSources, ...registrationHelpers]);
           const projects = data.projects.map(item => DialogueProject.importProject(JSON.stringify(item), workspace));
           replaceProject(() => {
-            openDocuments(projects, data.catalogs, data.active, helpers, data.language, null, manifests, registrationHelpers);
+            openDocuments({ projects, xml: data.catalogs, active: data.active, helpers, preferred: data.language,
+              manifests, registrationHelpers, saved: true });
             notice('Proyecto abierto.');
           });
         } else {
           const data = DialogueProject.importProject(source);
-          replaceProject(() => { openDocuments([data]); notice('Proyecto abierto.'); });
+          replaceProject(() => { openDocuments({ projects: [data], saved: true }); notice('Proyecto abierto.'); });
         }
         return;
       }
@@ -2080,7 +2256,7 @@
       if (!projects.length && !xml.length && !manifests.length && !helpers.length) throw new Error(warnings[0] || 'No se encontraron registros de diálogo ni catálogos XML.');
       if (modFolder) {
         replaceProject(() => {
-          openDocuments(projects.length ? projects : [DialogueProject.fresh()], xml, 0, helpers, language, null, manifests);
+          openDocuments({ projects: projects.length ? projects : [DialogueProject.fresh()], xml, helpers, preferred: language, manifests });
           reportImport(result);
         });
         return;
@@ -2088,8 +2264,8 @@
       const mergedHelpers = [...new Map([...textSources, ...helpers].map(file => [file.filename, file])).values()];
       if (projects.length) {
         replaceProject(() => {
-          openDocuments(projects, xml.length ? xml : catalogs, 0, mergedHelpers, language, null,
-            xml.length || manifests.length ? manifests : languageManifests, helpers);
+          openDocuments({ projects, xml: xml.length ? xml : catalogs, helpers: mergedHelpers, preferred: language,
+            manifests: xml.length || manifests.length ? manifests : languageManifests, registrationHelpers: helpers });
           reportImport(result);
         });
       } else {
@@ -2121,24 +2297,31 @@
   $('mod-folder').addEventListener('change', event => importSelection(event, true));
   $('save-project').addEventListener('click', () => {
     if (showPendingXml()) return;
-    const partialSources = files => files.map(file => file.source).filter(source => /\bpartial\b/.test(source));
-    const originalSources = partialSources(dialogueHelpers);
-    const currentSources = partialSources(textSources);
-    const separateSources = opened.some(item => item.csharp?.parser >= 4)
-      && (originalSources.length !== currentSources.length || originalSources.some((source, index) => source !== currentSources[index]));
-    const data = opened.length > 1 || catalogs.length || languageManifests.length || textSources.length || separateSources
-      ? { workspace: 1, projects: opened, catalogs: catalogs.map(catalog => ({
-        filename: catalog.filename, path: catalog.path, source: LocalizationCatalog.generate(catalog),
-      })), languageManifests: languageManifests.map(({ filename, path, source }) => ({ filename, path, source })),
-      ...(separateSources ? { dialogueSources: originalSources } : {}),
-      textSources, language, active: opened.indexOf(project) } : project;
-    download(`${JSON.stringify(data, null, 2)}\n`, 'application/json', `${fileName()}.json`);
-    dirtyProjects.clear();
-    dirtyCatalogs.clear();
-    dirtyStoryFiles.clear();
-    metadata();
-    notice('Proyecto guardado como JSON.');
+    try {
+      const checkpoint = snapshotWorkspace(opened.indexOf(project), true);
+      const { projects, helpers, manifests, registrationHelpers, xml, preferred, active } = checkpoint;
+      const partialSources = files => files.map(file => file.source).filter(source => /\bpartial\b/.test(source));
+      const originalSources = partialSources(registrationHelpers);
+      const currentSources = partialSources(helpers);
+      const separateSources = projects.some(item => item.csharp?.parser >= 4)
+        && (originalSources.length !== currentSources.length || originalSources.some((source, index) => source !== currentSources[index]));
+      const data = projects.length > 1 || xml.length || manifests.length || helpers.length || separateSources
+        ? { workspace: 1, projects, catalogs: xml.map(({ filename, path, editedSource }) => ({ filename, path, source: editedSource })),
+          languageManifests: manifests.map(({ filename, path, source }) => ({ filename, path, source })),
+          ...(separateSources ? { dialogueSources: originalSources } : {}), textSources: helpers, language: preferred, active }
+        : projects[active];
+      download(`${JSON.stringify(data, null, 2)}\n`, 'application/json', `${fileName(modFolder?.name)}.json`);
+      savedWorkspace = checkpoint;
+      dirtyProjects.clear();
+      dirtyCatalogs.clear();
+      dirtyStoryFiles.clear();
+      metadata();
+      notice('Todos los cambios se guardaron en el proyecto JSON.');
+    } catch (error) {
+      openModal('No se pudieron guardar los cambios', element('p', '', error.message));
+    }
   });
+  $('undo-project').addEventListener('click', undoWorkspace);
   $('export-xml').addEventListener('click', exportXml);
   $('story-content').addEventListener('click', () => showStory());
   $('edit-catalogs').addEventListener('click', editCatalogs);
@@ -2153,5 +2336,5 @@
   $('zoom-in').addEventListener('click', () => zoom(1.2));
   $('fit').addEventListener('click', fit);
   new ResizeObserver(draw).observe(board);
-  load(project);
+  openDocuments({ projects: opened });
 })();

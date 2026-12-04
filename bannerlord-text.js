@@ -46,11 +46,11 @@ const BannerlordText = (() => {
   }
 
   function render(text, enabled) {
-    if (!text.includes('{?')) return text.replaceAll('{newline}', '\n');
     function resolve(parts) {
       return parts.map(part => typeof part === 'string' ? part : resolve(enabled.has(part.name) ? part.yes : part.no)).join('');
     }
-    return resolve(parse(text)).replaceAll('{newline}', '\n');
+    const resolved = text.includes('{?') ? resolve(parse(text)) : text;
+    return BannerlordAnimation.strip(resolved).replaceAll('{newline}', '\n');
   }
 
   return { conditions, render };

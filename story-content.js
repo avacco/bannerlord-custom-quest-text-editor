@@ -15,19 +15,24 @@ const StoryContent = (() => {
   const questProperties = new Map([['Title', 'Título'], ['Description', 'Descripción'], ['AcceptedLog', 'Diario inicial'],
     ['SucceededLog', 'Diario de éxito'], ['TimedOutLog', 'Plazo vencido'], ['ProgressLogLabel', 'Nombre del objetivo']]);
   const popupParams = ['titleText', 'text', 'isAffirmativeOptionShown', 'isNegativeOptionShown', 'affirmativeText', 'negativeText', 'affirmativeAction', 'negativeAction'];
+  const interactionParams = new Map([
+    ['RegisterInteractionPrompt', ['topic', 'text']],
+    ['RegisterTopic', ['starter', 'topic', 'id', 'label', 'opening', 'choices', 'prompt', 'activity']],
+  ]);
   const startParams = ['goalValue', 'successValue', 'failValue', 'criticalSuccessValue', 'criticalFailValue', 'initialProgress', 'difficulty'];
   const optionParams = ['skill', 'trait', 'traitEffect', 'argumentStrength', 'givesCriticalSuccess', 'line', 'traitCorrelation',
     'canBlockOtherOption', 'canMoveToTheNextReservation', 'isInitiallyBlocked'];
-  const mayContain = source => /\b(?:ShowInquiry|StartPersuasion|PersuasionTask|PersuasionOptionArgs|QuestBase|\w+Quest(?:Base)?|AddLog|AddDiscreteLog)\b/.test(source);
+  const mayContain = source => /\b(?:ShowInquiry|RegisterInteractionPrompt|RegisterTopic|StartPersuasion|PersuasionTask|PersuasionOptionArgs|QuestBase|\w+Quest(?:Base)?|AddLog|AddDiscreteLog)\b/.test(source);
 
   function scan(file, members) {
-    if (!mayContain(file.source)) return { types: [], popups: [], starts: [], tasks: [] };
+    if (!mayContain(file.source)) return { types: [], popups: [], interactionPrompts: [], starts: [], tasks: [] };
     if (cache.has(file)) return cache.get(file);
     const { source } = file;
     const tokens = lex(source);
     const symbols = sourceSymbols(tokens);
     const types = new Map();
     const popups = [];
+    const interactionPrompts = [];
     const starts = [];
     const tasks = [];
     const lineAt = index => source.slice(0, tokens[index].start).split(/\r\n|\r|\n/).length;
@@ -105,13 +110,22 @@ const StoryContent = (() => {
           }) : [];
           const calls = fields.some(field => params.includes(field.reference?.member))
             ? (symbols.callSites.get(wrapper.name) ?? []).filter(call => ownerAt(call) === owner && methodAt(tokens, call)?.body !== wrapper.body) : [];
-          if (!calls.length) popups.push({ name: wrapper?.name ?? 'Ventana', fields, file, line: lineAt(i) });
+          if (!calls.length) popups.push({ name: wrapper?.name ?? 'Ventana', owner: owner?.qualified, fields, file, line: lineAt(i) });
           for (const call of calls) {
             const supplied = args(tokens, call + 1, params);
             const resolved = fields.map(field => params.includes(field.reference?.member)
               ? text(field.label, supplied.get(field.reference.member)) ?? field : field);
-            popups.push({ name: wrapper.name, fields: resolved, file, line: lineAt(call) });
+            popups.push({ name: wrapper.name, owner: owner?.qualified, fields: resolved, file, line: lineAt(call) });
           }
+        } else if (interactionParams.has(method) && tokens[open.pair + 1]?.value === ';') {
+          const owner = ownerAt(i)?.qualified;
+          if (owner !== 'YsmayChapterOne') continue;
+          const values = args(tokens, i + 1, interactionParams.get(method));
+          const topicRange = values.get('topic');
+          const topic = topicRange && tokens.slice(...topicRange).map(token => token.value).join('');
+          if (!/^Topic\.\w+$/.test(topic ?? '')) continue;
+          const narration = text('Texto de la ventana', values.get('prompt') ?? values.get('text'));
+          if (narration) interactionPrompts.push({ name: topic, topic, owner, fields: [narration], file, line: lineAt(i) });
         } else if (method === 'StartPersuasion' && tokens[i - 1].value === '.' && tokens[open.pair + 1]?.value === ';') {
           const owner = ownerAt(i);
           const entry = methodAt(tokens, i);
@@ -150,7 +164,7 @@ const StoryContent = (() => {
         if (!(error instanceof Error)) throw error;
       }
     }
-    const result = { types: [...types.values()], popups, starts, tasks };
+    const result = { types: [...types.values()], popups, interactionPrompts, starts, tasks };
     cache.set(file, result);
     return result;
   }
@@ -173,12 +187,22 @@ const StoryContent = (() => {
       const selected = linked.length ? linked : (candidates.length === 1 ? candidates : []);
       return { ...start, tasks: selected, fields: selected.flatMap(task => [...task.fields, ...task.options]) };
     });
-    return { popups: indexes.flatMap(index => index.popups), quests, persuasion };
+    const popups = indexes.flatMap(index => index.popups);
+    const interactionPrompts = indexes.flatMap(index => index.interactionPrompts);
+    const sharedPrompt = popups.find(popup => popup.owner === 'YsmayInteractionPrompt' && popup.name === 'Show');
+    if (interactionPrompts.length && sharedPrompt) {
+      const buttons = sharedPrompt.fields.filter(field => field.label.startsWith('Botón'));
+      popups.splice(popups.indexOf(sharedPrompt), 1);
+      for (const prompt of interactionPrompts) popups.push({ ...prompt, fields: [...prompt.fields, ...buttons] });
+    } else {
+      popups.push(...interactionPrompts);
+    }
+    return { popups, quests, persuasion };
   }
 
   function isRelevant(file, members) {
-    const { types, popups, starts, tasks } = scan(file, members);
-    return popups.length > 0 || starts.length > 0 || tasks.length > 0
+    const { types, popups, interactionPrompts, starts, tasks } = scan(file, members);
+    return popups.length > 0 || interactionPrompts.length > 0 || starts.length > 0 || tasks.length > 0
       || types.some(type => /Quest(?:Base)?$/.test(type.parent ?? '') || (type.parent && type.fields.length));
   }
 
