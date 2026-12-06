@@ -69,7 +69,7 @@ const DialogueProject = (() => {
         throw new Error('El proyecto contiene datos de origen C# inválidos.');
       }
       csharp = { filename, source };
-      if (parser === 2 || parser === 3 || parser === 4) csharp.parser = parser;
+      if ([2, 3, 4, 5].includes(parser)) csharp.parser = parser;
       if (string(path, 4096)) csharp.path = path;
       if (storyEdits !== undefined) {
         csharp.storyEdits = storyEdits;

@@ -16,6 +16,8 @@ const CSharpDialogue = (() => {
   ]);
   const flowCallbacks = new Map([['Condition', 'condition'], ['Consequence', 'consequence'], ['ClickableCondition', 'clickable']]);
   const flatParams = ['id', 'inputToken', 'outputToken', 'text', 'conditionDelegate', 'consequenceDelegate', 'priority', 'clickableConditionDelegate'];
+  const topicOwner = 'CompanionStory.YsmayChapterOne';
+  const topicParams = ['starter', 'topic', 'id', 'label', 'opening', 'choices', 'prompt', 'activity'];
   // These IssueBase properties supply the direct quest offer in IssuesCampaignBehavior.
   const issueOffer = new Map([
     ['IssueBriefByIssueGiver', ['npc', 'issue_offer', 'issue_explanation_player_response']],
@@ -463,7 +465,8 @@ const CSharpDialogue = (() => {
         const end = expressionEnd(tokens, i + 2);
         if (tokens[end]?.value === ';') {
           if (!definitions.has(name)) definitions.set(name, []);
-          definitions.get(name).push({ at: i, range: [i + 2, end], member: ['const', 'readonly'].includes(tokens[i - 2]?.value) });
+          const modifier = tokens[i - 2]?.value;
+          definitions.get(name).push({ at: i, range: [i + 2, end], member: ['const', 'readonly'].includes(modifier), constant: modifier === 'const' });
         }
       }
       const close = tokens[i + 1].pair;
@@ -544,17 +547,32 @@ const CSharpDialogue = (() => {
     const forwarded = args(tokens, register + 1, flatParams);
     const parameterName = range => range && range[1] - range[0] === 1 && parameters.has(tokens[range[0]].value)
       ? tokens[range[0]].value : undefined;
+    // The guard is supplied by the helper itself, including for newly added lines.
+    const consequence = forwarded.get('consequenceDelegate');
+    const [guard, end] = consequence ?? [];
+    let previewParameter;
+    if (receiver && tokens[guard]?.value === 'PreviewSafe' && tokens[guard + 1]?.pair === end - 1) {
+      const operands = ranges(tokens, guard + 2, end - 1);
+      const callback = parameterName(operands[0]);
+      const preview = parameterName(operands[1]);
+      if (operands.length === 2 && callback && preview && callback !== preview
+        && readCode(source, tokens, parameters.get(preview)) === 'false') {
+        forwarded.set('consequenceDelegate', operands[0]);
+        previewParameter = preview;
+      }
+    }
     const textParameter = parameterName(forwarded.get('text'));
     const destinationParameter = parameterName(forwarded.get('outputToken'));
-    const usedElsewhere = (name, except) => [...forwarded].some(([key, range]) => key !== except
-      && tokens.slice(...range).some(token => token.value === name));
+    const usedElsewhere = (name, except) => (name === previewParameter && except !== 'consequenceDelegate')
+      || [...forwarded].some(([key, range]) => key !== except && tokens.slice(...range).some(token => token.value === name));
     if (!textParameter || usedElsewhere(textParameter, 'text') || (receiver && usedElsewhere(receiver))) return null;
     const canRedirect = destinationParameter && !usedElsewhere(destinationParameter, 'outputToken');
     const writer = forwardingWriter(tokens, line, method.name, parameters, forwarded, parameterName, usedElsewhere, receiver);
-    return { source, tokens, name: method.name, parameters, forwarded, parameterName, textParameter, destinationParameter, canRedirect, writer, line, receiver };
+    return { source, tokens, name: method.name, parameters, forwarded, parameterName, textParameter, destinationParameter, canRedirect, writer, line, receiver,
+      minVersion: previewParameter ? 5 : 4 };
   }
 
-  function forwardedCall(source, tokens, call, definition, symbols, lineAt, owner) {
+  function forwardedCall(source, tokens, call, definition, symbols, lineAt, owner, version) {
     const supplied = args(tokens, call + 1, [...definition.parameters.keys()]);
     const code = key => {
       const range = definition.forwarded.get(key);
@@ -568,10 +586,15 @@ const CSharpDialogue = (() => {
       for (let i = start; i < end; i += 2) {
         if (i + 1 < end && definition.tokens[i + 1].value !== '+') throw new Error('Ruta auxiliar calculada.');
         const name = definition.parameterName([i, i + 1]);
-        value += supplied.has(name) ? literal(tokens, supplied.get(name), 'La ruta auxiliar')
+        value += supplied.has(name) ? suppliedIdentifier(supplied.get(name))
           : literal(definition.tokens, name ? definition.parameters.get(name) : [i, i + 1], 'La ruta auxiliar');
       }
       return value;
+    }
+    function suppliedIdentifier(range) {
+      const [start, end] = range;
+      const constant = version >= 5 && end - start === 1 && symbols.definitionAt(tokens[start].value, start);
+      return literal(tokens, constant?.constant ? constant.range : range, 'La ruta auxiliar');
     }
     const text = sourceText(source, tokens, supplied.get(definition.textParameter), false, true, symbols);
     const end = tokens[call + 1].pair;
@@ -672,6 +695,84 @@ const CSharpDialogue = (() => {
     return { speaker, priority, name, from, to, text, id, prefix, suffix, callbacks, receiver };
   }
 
+  function companionTopicTemplate(declaration, wrappers) {
+    const npc = wrappers.get(topicOwner + '.Npc');
+    const reply = wrappers.get(topicOwner + '.Reply');
+    if (!declaration || !npc || !reply) return null;
+    const { tokens, method } = declaration;
+    const { open, body } = method;
+    const parameters = ranges(tokens, open + 1, tokens[open].pair);
+    if (tokens[body].value !== '{' || parameters.length !== topicParams.length) return null;
+    for (const [index, range] of parameters.entries()) {
+      const words = tokens.slice(...range).map(token => token.value);
+      if (topicParams[index] === 'activity') {
+        if (words.join(' ') !== 'bool activity = false') return null;
+      } else if (words.at(-1) !== topicParams[index]) return null;
+    }
+
+    // Match the shared registration layout and read its two common texts from C#.
+    const expected = lex(`
+      RegisterInteractionPrompt(topic, prompt);
+      string token = "cs_" + id + "_open";
+      string offeredQuestion = "cs_" + id + "_offered_question";
+      Reply(starter, id + "_ask", activity ? "cs_topics_activity" : "cs_topics_chat", token, label, () => TopicAvailable(topic));
+      Npc(starter, id + "_start", "start", offeredQuestion, INTRO, condition: () => _openingTopic == topic && IsTalkingToYsmay());
+      Reply(starter, id + "_offered_ask", offeredQuestion, token, label);
+      Reply(starter, id + "_offered_later", offeredQuestion, "close_window", LATER);
+      Npc(starter, id + "_manual", token, choices, opening);
+    `);
+    if (tokens[body].pair !== body + 1 + expected.length) return null;
+    const shared = new Map();
+    for (const [index, { value }] of expected.entries()) {
+      const at = body + 1 + index;
+      if (value === 'INTRO' || value === 'LATER') {
+        const reference = textReference(tokens, [at, at + 1]);
+        if (!reference?.textRange) return null;
+        const { textRange, ...text } = reference;
+        shared.set(value, text);
+      } else if (tokens[at].value !== value) return null;
+    }
+    return { npc: npc.writer, reply: reply.writer, introText: shared.get('INTRO'), laterText: shared.get('LATER') };
+  }
+
+  function companionTopicSlots(source, tokens, call, template, lineNumber) {
+    const values = args(tokens, call + 1, topicParams);
+    const id = literal(tokens, values.get('id'), 'El ID del tema');
+    const choices = values.get('choices');
+    const destination = literal(tokens, choices, 'El destino del tema');
+    const topicRange = values.get('topic');
+    const topic = topicRange && tokens.slice(...topicRange).map(token => token.value).join('');
+    const activity = values.has('activity') ? readCode(source, tokens, values.get('activity')) : 'false';
+    if (!/^Topic\.\w+$/.test(topic ?? '') || !['true', 'false'].includes(activity)) throw new Error('La ruta del tema se calcula en C#.');
+    const open = `cs_${id}_open`;
+    const offered = `cs_${id}_offered_question`;
+    const start = tokens[call].start;
+    const end = tokens[tokens[call + 1].pair].end;
+    const origin = 'RegisterTopic';
+    const field = name => {
+      const reference = textReference(tokens, values.get(name));
+      if (!reference?.textRange) throw new Error('El tema necesita un texto literal para «' + name + '».');
+      return reference;
+    };
+    const label = field('label');
+    const opening = field('opening');
+    const destinationRange = { start: tokens[choices[0]].start, end: tokens[choices[1] - 1].end };
+    const { npc, reply, introText, laterText } = template;
+    const make = (writer, suffix, from, to, reference, condition = '', range = null) => ({
+      kind: 'forwarded', template: true, origin, start, end, lineNumber, destinationRange: range,
+      lines: [{ speaker: writer.speaker, key: writer.prefix + id + suffix + writer.suffix, from, to,
+        text: reference?.fallback || '', localization: '', computedText: true, reference,
+        condition, consequence: '', clickable: '', persuasion: '', priority: writer.priority }],
+    });
+    return [
+      { ...make(reply, '_ask', activity === 'true' ? 'cs_topics_activity' : 'cs_topics_chat', open, label, `() => TopicAvailable(${topic})`), sharedMenu: true },
+      make(npc, '_start', 'start', offered, introText, `() => _openingTopic == ${topic} && IsTalkingToYsmay()`),
+      make(reply, '_offered_ask', offered, open, label),
+      make(reply, '_offered_later', offered, 'close_window', laterText),
+      make(npc, '_manual', open, destination, opening, '', destinationRange),
+    ];
+  }
+
   function partialWorkspace(files) {
     const sources = new Map();
     const declarations = new Map();
@@ -680,7 +781,7 @@ const CSharpDialogue = (() => {
       const tokens = lex(source);
       const types = typeScopes(tokens);
       if (![...types.values()].some(type => type.partial)) continue;
-      sources.set(source, { types, tokens, wrappers: new Set(), localNames: new Set() });
+      sources.set(source, { types, tokens, wrappers: new Map(), localNames: new Set() });
       for (let i = 1; i < tokens.length; i++) {
         const name = tokens[i].value;
         const open = tokens[i + 1];
@@ -721,15 +822,19 @@ const CSharpDialogue = (() => {
           { speaker, priority: priorityResolver(tokens)(priorityCode) }, receiver);
         if (!definition?.writer) continue;
         wrappers.set(key, definition);
-        sources.get(source).wrappers.add(tokens[body + 1].start);
+        sources.get(source).wrappers.set(tokens[body + 1].start, definition.minVersion);
       } catch {
         // Leave signatures outside the supported forwarding pattern as ordinary C#.
       }
     }
-    return { sources, wrappers };
+    const topicDeclarations = declarations.get(topicOwner + '.RegisterTopic') ?? [];
+    const topicDeclaration = topicDeclarations.length === 1 ? topicDeclarations[0] : null;
+    const topic = companionTopicTemplate(topicDeclaration, wrappers);
+    if (topic) sources.get(topicDeclaration.source).topicBody = topicDeclaration.method.body;
+    return { sources, wrappers, topic };
   }
 
-  function expandPartialRegistrations(source, index, wrappers, symbols, lineAt, warn) {
+  function expandPartialRegistrations(source, index, workspace, symbols, lineAt, warn, version) {
     const { tokens, types, localNames } = index;
     const slots = [];
     for (const [name, calls] of symbols.callSites) {
@@ -737,12 +842,16 @@ const CSharpDialogue = (() => {
       for (const call of calls) {
         if (!['{', '}', ';', ')', 'else', ':'].includes(tokens[call - 1]?.value)) continue;
         const type = containingType(tokens, types, call);
-        const definition = type?.partial && wrappers.get(type.name + '.' + name);
-        if (!definition) continue;
+        if (!type?.partial) continue;
+        const definition = workspace.wrappers.get(type.name + '.' + name);
+        const topic = version >= 5 && type.name === topicOwner && workspace.topic;
+        const topicCall = topic && name === 'RegisterTopic';
+        if (!topicCall && (!definition || definition.minVersion > version)) continue;
         const owner = methodAt(tokens, call)?.body;
-        if (owner === undefined) continue;
+        if (owner === undefined || (topic && owner === index.topicBody)) continue;
         try {
-          slots.push(forwardedCall(source, tokens, call, definition, symbols, lineAt, owner));
+          if (topicCall) slots.push(...companionTopicSlots(source, tokens, call, topic, lineAt(call)));
+          else slots.push(forwardedCall(source, tokens, call, definition, symbols, lineAt, owner, version));
         } catch (error) {
           warn(lineAt(call), name, error.message);
         }
@@ -862,7 +971,8 @@ const CSharpDialogue = (() => {
         } else {
           let receiverStart = i - 2;
           while (tokens[receiverStart - 1]?.value === '.' && receiverStart >= 2) receiverStart -= 2;
-          if (partial?.wrappers.has(tokens[receiverStart].start)) { i = end; continue; }
+          const wrapperVersion = partial?.wrappers.get(tokens[receiverStart].start);
+          if (wrapperVersion && wrapperVersion <= version) { i = end; continue; }
           const receiver = tokens.slice(receiverStart, i - 1).map(token => token.value).join('');
           if (!/^(?:@?[\p{L}_][\p{L}\p{N}_]*\.)*@?[\p{L}_][\p{L}\p{N}_]*$/u.test(receiver)
             || !['{', '}', ';', ')', 'else'].includes(tokens[receiverStart - 1]?.value) && receiverStart !== 0) {
@@ -891,7 +1001,7 @@ const CSharpDialogue = (() => {
     }
     if (version < 3) return { slots, warnings };
     const expanded = expandLocalRegistrations(source, tokens, slots, symbols, lineAt, warn);
-    if (partial) expanded.push(...expandPartialRegistrations(source, partial, workspace.wrappers, symbols, lineAt, warn));
+    if (partial) expanded.push(...expandPartialRegistrations(source, partial, workspace, symbols, lineAt, warn, version));
     assignWriters(expanded);
     expanded.push(...issueRegistrations(source, tokens, symbols, lineAt));
     expanded.sort((a, b) => a.start - b.start);
@@ -966,7 +1076,7 @@ const CSharpDialogue = (() => {
   }
 
   function importFile(source, filename, workspace = partialWorkspace([{ source }])) {
-    const version = workspace.sources.has(source) ? 4 : 3;
+    const version = workspace.sources.has(source) ? 5 : 3;
     const parsed = parse(source, filename, version, workspace);
     if (!parsed.slots.length) throw new Error(parsed.warnings[0] || 'No se encontraron registros de diálogos de Bannerlord.');
     const project = build(source, filename, parsed);

@@ -43,7 +43,7 @@ La búsqueda de fuentes omite carpetas de compilación como `bin` y `obj` para e
 
 Si tienes el mod instalado con solo el binario, **Catálogos XML** permite editar las traducciones disponibles. Para acceder al grafo de diálogos, abre la carpeta que incluye las fuentes `.cs`.
 
-Para **CompanionStory**, abre la raíz que contiene `YsmayDialogue.cs`, `Scenes` y `Module`. **Archivo activo** permite cambiar entre el primer encuentro, la revancha, el reclutamiento y la primera batalla de Ysmay. **Probar diálogo** puede seguir las ramas que continúan en otra escena y el ZIP guarda cada cambio en su archivo de origen.
+Para **CompanionStory**, abre la raíz que contiene `YsmayDialogue.cs`, `Scenes` y `Module`. Usa **Archivo activo** para cambiar entre las escenas de Ysmay. La vista previa reúne las opciones de conversación y de actividades de los distintos archivos en sus menús. Para editar la etiqueta o la apertura de un tema registrado con `RegisterTopic`, selecciona su línea y usa **Texto C#** o la entrada del catálogo. El ZIP guarda cada cambio en su archivo de origen.
 
 También puedes trabajar con archivos sueltos.
 

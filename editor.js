@@ -784,7 +784,9 @@
     const template = Boolean(slot?.template);
     const newLocal = newForwardedLine(slot, line);
     const writer = newLocal ? slot.writers?.find(writer => writer.speaker === line.speaker) : null;
-    const descriptor = textDescriptor(line);
+    const resolved = lineReference(line);
+    const descriptor = textDescriptor(line, resolved);
+    const topicText = slot?.origin === 'RegisterTopic' && resolved?.reference.textRange;
     const xml = xmlText(line, descriptor);
     const displayed = displayEntry(xml, descriptor);
     const primary = displayed && (displayed.language === language || !displayed.language) ? displayed : null;
@@ -802,15 +804,28 @@
     const preview = primary ? null : conditionalPreview(() => rawLineText(line));
     if (primary) {
       container.append(catalogField(primary, true));
-    } else if (preview.preview.hidden && ((line.computedText && descriptor) || (descriptor?.id && shown !== line.text))) {
+    } else if (preview.preview.hidden && ((line.computedText && descriptor && !topicText) || (descriptor?.id && shown !== line.text))) {
       const visibleText = textField('Texto mostrado', { text: shown }, 'text', { multiline: true, readOnly: true });
       visibleText.querySelector('textarea').dataset.shownText = '';
       container.append(visibleText);
     }
-    container.append(
-      textField(line.computedText ? 'Referencia C#' : 'Texto', line, 'text', {
+    if (topicText) {
+      const input = element('textarea');
+      input.value = descriptor.fallback;
+      input.maxLength = 10000;
+      input.addEventListener('input', () => {
+        StoryContent.updateText(resolved.file, resolved.reference, input.value);
+        dirtyStoryFiles.add(resolved.file);
+        metadata();
+        refreshTextViews();
+      });
+      container.append(field('Texto C#', input));
+    } else {
+      container.append(textField(line.computedText ? 'Referencia C#' : 'Texto', line, 'text', {
         max: 10000, raw: true, multiline: true, readOnly: line.computedText, placeholder: 'Escribe lo que dirá el personaje', onInput: preview?.update,
-      }),
+      }));
+    }
+    container.append(
       ...(preview ? [preview.preview] : []),
       animations,
       selectField('Quién habla', line.speaker, [['player', 'Jugador'], ['npc', 'PNJ']].filter(([speaker]) =>
@@ -1762,10 +1777,18 @@
     const previewStart = { source: project, state: findState(selectedState) ?? findState(project.entry) };
     let current = previewStart;
     const history = [];
+    const sharedMenus = new Set();
+    for (const source of opened) {
+      if (!source.csharp) continue;
+      const slots = CSharpDialogue.registrations(source.csharp).slots;
+      for (const slot of slots) if (slot.sharedMenu) sharedMenus.add(slot.lines[0].from);
+    }
+    const menuLinks = (state, source) => sharedMenus.has(state.token) ? linkedSources(state, source) : [];
     const sources = new Set([project]);
     for (const source of sources) {
-      for (const state of source.states.filter(state => state.external)) {
-        for (const { candidate } of linkedSources(state, source)) sources.add(candidate);
+      for (const state of source.states) {
+        const links = state.external ? linkedSources(state, source) : menuLinks(state, source);
+        for (const { candidate } of links) sources.add(candidate);
       }
     }
     const active = new Set();
@@ -1825,14 +1848,17 @@
         }
         return;
       }
-      const available = source.lines.filter(line => line.source === state.id && (!line.condition || active.has(line.condition)));
-      available.sort((a, b) => Number(b.priority) - Number(a.priority));
+      const branches = [{ candidate: source, target: state }, ...menuLinks(state, source)];
+      const available = branches.flatMap(({ candidate, target }) => candidate.lines
+        .filter(line => line.source === target.id && (!line.condition || active.has(line.condition)))
+        .map(line => ({ line, source: candidate })));
+      available.sort((a, b) => Number(b.line.priority) - Number(a.line.priority));
       if (!available.length) {
         preview.append(element('p', 'hint', 'Ninguna línea está disponible con estas condiciones.'));
         return;
       }
-      const npc = available.find(line => line.speaker === 'npc');
-      const follow = line => {
+      const npc = available.find(({ line }) => line.speaker === 'npc');
+      const follow = ({ line, source }) => {
         const destination = source.states.find(state => state.id === line.destination);
         if (!destination) {
           preview.append(element('p', 'hint', 'La línea necesita un destino.'));
@@ -1851,12 +1877,13 @@
         drawPreview(true);
       };
       if (npc) {
-        preview.append(paragraphFor(npc, source));
+        preview.append(paragraphFor(npc.line, npc.source));
         options.append(button('Continuar', () => follow(npc), 'primary'));
       } else {
-        options.append(...available.map(line => {
+        options.append(...available.map(option => {
+          const { line, source } = option;
           const text = displayText(line, source);
-          const choice = button(line.repeat ? `Lista dinámica · ${text}` : text, () => follow(line));
+          const choice = button(line.repeat ? `Lista dinámica · ${text}` : text, () => follow(option));
           choice.disabled = Boolean(line.clickable && !active.has(line.clickable));
           return choice;
         }));
